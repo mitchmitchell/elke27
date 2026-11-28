@@ -166,11 +166,27 @@ class _QueuedRequest:
 
 @dataclass(slots=True)
 class KeepaliveStats:
-    """Keepalive counters since the kernel was created. Counts and timings only.
+    """Keepalive counters and timings since the kernel was created, plus whether a
+    probe is outstanding right now.
 
-    ``misses`` counts every failed keepalive check, including checks where the
-    probe never left (send error, send-wait timeout, session not active), so it
-    can exceed ``probes_sent - replies - rescued``.
+    - ``probes_sent``: probes whose write to the panel was confirmed.
+    - ``replies``: probes answered before their reply deadline.
+    - ``rescued``: probes with no reply where other traffic arrived after the
+      probe was written, so the link was kept. Always a subset of
+      ``probe_timeouts``.
+    - ``misses``: every failed keepalive check, including checks where the probe
+      never left (send error, send-wait timeout, session not active), so it can
+      exceed ``probes_sent - replies - rescued``.
+    - ``consecutive_missed``: misses since the last good check.
+    - ``last_round_trip_s`` / ``max_round_trip_s``: seconds from a probe's
+      confirmed write to its reply, for the latest and the slowest reply.
+    - ``probes_failed``: probes that never left (send error, send-wait timeout,
+      abort).
+    - ``probe_timeouts``: written probes whose reply deadline passed.
+    - ``probe_in_flight``: a keepalive probe has started and not yet finished.
+
+    A probe from a session that ``connect`` replaced is not counted after the
+    replacement.
     """
 
     probes_sent: int = 0
@@ -180,6 +196,19 @@ class KeepaliveStats:
     consecutive_missed: int = 0
     last_round_trip_s: float | None = None
     max_round_trip_s: float | None = None
+    probes_failed: int = 0
+    probe_timeouts: int = 0
+    probe_in_flight: bool = False
+    """True while a keepalive probe has started and not yet finished."""
+
+
+@dataclass(slots=True)
+class _KeepaliveProbe:
+    """The outstanding keepalive probe: its seq and, once its write is confirmed,
+    the send instant its round-trip time is measured from."""
+
+    seq: int
+    sent_at: float | None = None
 
 
 def _queued_request_is_keepalive(item: _QueuedRequest) -> bool:
@@ -474,6 +503,7 @@ class E27Kernel:
         self._closed_explicitly = False
         self._sent_events = {}
         self._confirmed_sent_seqs: set[int] = set()
+        self._keepalive_probe: _KeepaliveProbe | None = None
         # Correlation-only pending entries for fire-and-forget sends (#40). Nothing
         # waits on them, so they are dropped on close and on every connect.
         self._fire_and_forget_pending_seqs: set[int] = set()
@@ -624,11 +654,11 @@ class E27Kernel:
         E27Kernel.connect accepts E27LinkKeys and client_identity, creates/stores a session.Session, performs HELLO,
         and returns the session state (confirming ACTIVE).
         """
+        self._refuse_inside_keepalive_task("connect")
         await asyncio.to_thread(self.load_features_blocking, None)
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         loop = self._loop
-        self._drop_fire_and_forget_pending()  # never carry correlation across sessions
         if session_config is None and panel is None:
             raise KernelMissingContextError(
                 "connect() requires panel context or session_config (HA must pass host/port)."
@@ -664,10 +694,12 @@ class E27Kernel:
             raise KernelMissingContextError("connect() requires client_identity with mn and sn.")
 
         cfg = session_config or session_mod.SessionConfig(host=host, port=port)
-        self._keepalive_enabled = bool(cfg.keepalive_enabled)
-        self._keepalive_interval_s = float(cfg.keepalive_interval_s)
-        self._keepalive_timeout_s = float(cfg.keepalive_timeout_s)
-        self._keepalive_max_missed = int(cfg.keepalive_max_missed)
+        keepalive_settings = (
+            bool(cfg.keepalive_enabled),
+            float(cfg.keepalive_interval_s),
+            float(cfg.keepalive_timeout_s),
+            int(cfg.keepalive_max_missed),
+        )
         cfg = replace(cfg, keepalive_enabled=False)
 
         self._closed_explicitly = False
@@ -684,31 +716,46 @@ class E27Kernel:
         def _do_connect_sync() -> session_mod.SessionInfo:
             return s.connect()
 
-        connect_cf: concurrent.futures.Future[session_mod.SessionInfo] = _CONNECT_EXECUTOR.submit(
-            _do_connect_sync
-        )
+        keepalive_was_running = self._keepalive_task is not None and not self._keepalive_task.done()
         try:
-            await asyncio.wrap_future(connect_cf, loop=loop)
-        except asyncio.CancelledError:
+            await self._stop_keepalive_and_wait()
+            connect_cf: concurrent.futures.Future[session_mod.SessionInfo] = (
+                _CONNECT_EXECUTOR.submit(_do_connect_sync)
+            )
+            try:
+                await asyncio.wrap_future(connect_cf, loop=loop)
+            except asyncio.CancelledError:
 
-            def _close_after_connect(
-                _cf: concurrent.futures.Future[session_mod.SessionInfo],
-            ) -> None:
-                def _close() -> None:
-                    with contextlib.suppress(Exception):
+                def _close_after_connect(
+                    _cf: concurrent.futures.Future[session_mod.SessionInfo],
+                ) -> None:
+                    def _close() -> None:
+                        with contextlib.suppress(Exception):
+                            s.close()
+
+                    try:
+                        loop.call_soon_threadsafe(_close)
+                    except RuntimeError:
                         s.close()
 
-                try:
-                    loop.call_soon_threadsafe(_close)
-                except RuntimeError:
-                    s.close()
-
-            connect_cf.add_done_callback(_close_after_connect)
+                connect_cf.add_done_callback(_close_after_connect)
+                raise
+            except Exception as e:
+                raise KernelError(f"Session connect failed for {host}:{port}: {e}") from e
+        except BaseException:
+            if keepalive_was_running:
+                self._start_keepalive()
             raise
-        except Exception as e:
-            raise KernelError(f"Session connect failed for {host}:{port}: {e}") from e
 
         self._session = s
+        self._reset_outbound_send_tracking()
+        self._drop_fire_and_forget_pending()
+        (
+            self._keepalive_enabled,
+            self._keepalive_interval_s,
+            self._keepalive_timeout_s,
+            self._keepalive_max_missed,
+        ) = keepalive_settings
 
         if s.state != session_mod.SessionState.ACTIVE:
             raise KernelError(
@@ -777,7 +824,12 @@ class E27Kernel:
         )
 
     async def close(self) -> None:
-        """Close any active session. Idempotent."""
+        """Close any active session. Idempotent.
+
+        Stops the keepalive loop and waits for it, and any probe it was running,
+        to finish before the session is closed. Raises ``KernelError`` when called
+        from inside the keepalive task.
+        """
         close_exc = (
             KernelError("Kernel closed.")
             if self._session is not None
@@ -787,7 +839,9 @@ class E27Kernel:
             self._fail_all_pending_commands(close_exc)
             self._cancel_all_transport_retry_timers()
             return
-        self._stop_keepalive()
+        self._refuse_inside_keepalive_task("close")
+        await self._stop_keepalive_and_wait()
+        self._keepalive_missed = 0
         self._fail_all_pending_commands(close_exc)
         self._cancel_all_transport_retry_timers()
 
@@ -829,6 +883,37 @@ class E27Kernel:
         )
         self._keepalive_task = self._loop.create_task(self._keepalive_loop())
 
+    def _refuse_inside_keepalive_task(self, caller: str) -> None:
+        """Raise ``KernelError`` when called from inside the keepalive task, which
+        cannot stop and wait for itself."""
+        task = self._keepalive_task
+        if task is not None and task is asyncio.current_task():
+            raise KernelError(f"{caller}() cannot run inside the keepalive task.")
+
+    async def _stop_keepalive_and_wait(self) -> None:
+        """Stop the keepalive loop and wait until its task, and any probe it was
+        running, has finished.
+
+        A probe releases its own transport and pending reply when it is cancelled,
+        so once this returns nothing from the stopped loop is left in the request
+        slot. A cancellation that arrives while waiting is held until the task
+        has finished and is then raised, so a caller that restarts keepalive
+        after a cancellation never runs two loops at once.
+        """
+        task = self._keepalive_task
+        self._stop_keepalive()
+        if task is None:
+            return
+        cancelled: asyncio.CancelledError | None = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        consume_outcome(task)
+        if cancelled is not None:
+            raise cancelled
+
     def _stop_keepalive(self) -> None:
         if self._keepalive_task is None:
             self._keepalive_wake = None
@@ -836,7 +921,6 @@ class E27Kernel:
         if not self._keepalive_task.done():
             self._keepalive_task.cancel()
         self._keepalive_task = None
-        self._keepalive_missed = 0
         self._keepalive_inflight = False
         self._keepalive_probe_requested = False
         self._keepalive_wake = None
@@ -903,7 +987,11 @@ class E27Kernel:
         ``rescued`` counts probes with no reply where other traffic arrived after
         the probe, so the link was kept.
         """
-        return replace(self._keepalive_stats, consecutive_missed=self._keepalive_missed)
+        return replace(
+            self._keepalive_stats,
+            consecutive_missed=self._keepalive_missed,
+            probe_in_flight=self._keepalive_probe is not None,
+        )
 
     async def _keepalive_loop(self) -> None:
         if self._keepalive_wake is None:
@@ -1001,11 +1089,6 @@ class E27Kernel:
                 seq, E27Timeout(f"Keepalive probe abandoned: seq={seq}"), drop_pending_response=True
             )
 
-    def _probe_sent_at(self, seq: int) -> float | None:
-        if self._active_seq != seq:
-            return None
-        return self._active_sent_at
-
     async def _send_keepalive_request(self, *, force: bool = False) -> bool:
         """Send one ``system.r_u_alive`` probe and report whether the link is alive.
 
@@ -1038,11 +1121,14 @@ class E27Kernel:
         ):
             return True
         self._keepalive_inflight = True
+        stats = self._keepalive_stats
         future: asyncio.Future[Mapping[str, Any]] | None = None
+        seq = self._next_seq()
+        probe = _KeepaliveProbe(seq)
+        self._keepalive_probe = probe
         try:
             builder = self.requests.require(("system", "r_u_alive"))
             payload = builder()
-            seq = self._next_seq()
             future = self._pending_responses.create(
                 seq,
                 command_key="system_r_u_alive",
@@ -1065,22 +1151,24 @@ class E27Kernel:
                 )
             except Exception:  # noqa: BLE001 -- preserve broad except handling intentionally
                 self._abandon_unsent_probe(seq)
+                stats.probes_failed += 1
                 return False
-            probe_sent_at = self._probe_sent_at(seq)
             queued_at = self.now()
             try:
                 # A HIGH-priority probe can wait behind one in-flight command
                 # (up to its own reply timeout); never wait forever on a wedged
                 # outbound queue.
-                await asyncio.wait_for(sent_event.wait(), timeout=self._keepalive_send_wait_s)
+                async with asyncio.timeout(self._keepalive_send_wait_s):
+                    await sent_event.wait()
             except TimeoutError:
-                if not self.was_request_sent(seq):
+                if probe.sent_at is None:
                     self._abandon_unsent_probe(seq)
                     self._log.info(
                         "E27 keepalive probe could not be sent within %.1fs: seq=%s",
                         self._keepalive_send_wait_s,
                         seq,
                     )
+                    stats.probes_failed += 1
                     return self._rx_thread_at > queued_at
                 self._log.debug(
                     "E27 keepalive probe write confirmed as its %.1fs send wait ended: "
@@ -1089,22 +1177,19 @@ class E27Kernel:
                     seq,
                     self.now() - queued_at,
                 )
-            if not self.was_request_sent(seq):
+            sent_at = probe.sent_at
+            if sent_at is None:
                 self._abandon_unsent_probe(seq)
                 self._log.debug("E27 keepalive probe failed before it was sent: seq=%s", seq)
+                stats.probes_failed += 1
                 return False
             self.forget_request_sent(seq)
-            if probe_sent_at is None:
-                probe_sent_at = self._probe_sent_at(seq)
-            sent_at = probe_sent_at if probe_sent_at is not None else self.now()
-            stats = self._keepalive_stats
             stats.probes_sent += 1
             self._log.debug("E27 keepalive probe sent")
             try:
                 await future
             except E27Timeout:
-                # Info, not warning: if this means the link is dead, the client
-                # logs the single "Panel connection lost" warning.
+                stats.probe_timeouts += 1
                 if self._log.isEnabledFor(logging.INFO):
                     self._log.info(
                         "E27 keepalive response missing for seq=%s session_id=%s",
@@ -1125,8 +1210,8 @@ class E27Kernel:
                     exc_info=True,
                 )
                 return self._rx_thread_at > sent_at
-            rtt = max(0.0, self.now() - sent_at)
             stats.replies += 1
+            rtt = self.now() - sent_at
             stats.last_round_trip_s = rtt
             if stats.max_round_trip_s is None or rtt > stats.max_round_trip_s:
                 stats.max_round_trip_s = rtt
@@ -1138,7 +1223,13 @@ class E27Kernel:
                 self._keepalive_timeout_s,
             )
             return True
+        except asyncio.CancelledError:
+            self.cancel_command_transport(
+                seq, ConnectionLost("Keepalive stopped while its probe was outstanding.")
+            )
+            raise
         finally:
+            self._keepalive_probe = None
             self._keepalive_inflight = False
             if future is not None:
                 consume_outcome(future)
@@ -1865,7 +1956,11 @@ class E27Kernel:
             self.dispatcher.drop_pending(seq)
         self._fire_and_forget_pending_seqs.clear()
 
+    def _reset_outbound_send_tracking(self) -> None:
+        self._confirmed_sent_seqs.clear()
+
     def _fail_all_pending_commands(self, exc: BaseException) -> None:
+        self._reset_outbound_send_tracking()
         self._drop_fire_and_forget_pending()
         queued_items: list[_QueuedRequest] = self._drain_transport_retry_waiters()
         for queue in (self._request_queue_high, self._request_queue_normal):
@@ -2125,6 +2220,9 @@ class E27Kernel:
         self._last_exchange_at = now
         if seq in self._sent_events:
             self._confirmed_sent_seqs.add(seq)
+        probe = self._keepalive_probe
+        if probe is not None and probe.seq == seq:
+            probe.sent_at = now
         self._signal_sent_event(seq)
 
     def was_request_sent(self, seq: int) -> bool:
