@@ -16,13 +16,18 @@ Counted in ``test`` (helpers included, fixtures excluded):
   (``t0 = time.monotonic()``, then ``assert elapsed < 0.5``) times the test just like
   one inside the assert.
 
+Each construct is its own site: ``for _ in range(3): await asyncio.sleep(0)`` is two
+(the loop and the yield), and two nested ``range()`` or ``while`` loops around one
+sleep are two loops, so removing such a construct lowers the count by more than one.
+
 In ``src`` an ``asyncio.sleep(0)`` yield seam is always a finding: production code
 does not add a sleep so that a test can interleave.
 
 The count per file must equal ``SLEEP_CEILING``: above the entry (or unlisted)
 fails, and below it fails until the entry is lowered. A site that must stay needs
 ``# noqa: ELK204 -- <reason> (expires YYYY-MM-DD, approved by <Name>)`` on its line
-(see ``devtools/allow.py``); it is then not counted.
+(see ``devtools/allow.py``); it is then not counted. An expired or unapproved marker
+is always a finding, even when the file's count matches its entry.
 
 Usage: ``python devtools/sleepcheck.py [--root DIR] [--baseline DIR] [--counts]``.
 With ``--baseline`` the counts of that tree are the ceiling (to replay the check on a
@@ -54,9 +59,11 @@ CLOCKS = {
     "time.perf_counter_ns",
 }
 _LOOP_FACTORIES = ("get_running_loop", "get_event_loop")
+REJECTED = " (exception rejected: "
 
 SLEEP_CEILING: dict[str, int] = {
     "test/helpers/fake_session.py": 1,
+    "test/helpers/keepalive_link.py": 5,
     "test/helpers/keepalive_seam.py": 6,
     "test/helpers/panel_command_driver.py": 2,
     "test/helpers/panel_simulator.py": 3,
@@ -79,8 +86,9 @@ SLEEP_CEILING: dict[str, int] = {
     "test/test_e27_async_execute_seq.py": 3,
     "test/test_e27_configured_names_live.py": 7,
     "test/test_e27_link_raw_buffers.py": 3,
-    "test/test_keepalive_probe_deadline.py": 11,
+    "test/test_keepalive_probe_deadline.py": 10,
     "test/test_keepalive_stats.py": 2,
+    "test/test_keepalive_stats_issue95.py": 13,
     "test/test_keepalive_two_miss.py": 10,
     "test/test_kernel_extra.py": 5,
     "test/test_kernel_request_state.py": 6,
@@ -213,7 +221,7 @@ def sites(source: str, in_src: bool, today: dt.date) -> list[tuple[int, str]]:
     for line, text in sorted(found):
         skip, problem = allow.verdict(markers, line, CODE)
         if not skip:
-            kept.append((line, f"{text} ({problem})" if problem else text))
+            kept.append((line, f"{text}{REJECTED}{problem})" if problem else text))
     return kept
 
 
@@ -232,7 +240,10 @@ def scan(root: Path, today: dt.date) -> dict[str, list[tuple[int, str]]]:
 
 
 def findings(found: dict[str, list[tuple[int, str]]], ceiling: dict[str, int]) -> list[str]:
-    """Rendered findings for every file whose count differs from its ceiling."""
+    """Rendered findings for every file whose count differs from its ceiling.
+
+    A site whose exception marker was rejected is reported whatever the count.
+    """
     out: list[str] = []
     for rel in sorted(found.keys() | ceiling.keys()):
         hits = found.get(rel, [])
@@ -242,7 +253,9 @@ def findings(found: dict[str, list[tuple[int, str]]], ceiling: dict[str, int]) -
                 f"{rel}:{line} {CODE} {text} ({len(hits)} sites, ceiling {limit})"
                 for line, text in hits
             ]
-        elif len(hits) < limit:
+            continue
+        out += [f"{rel}:{line} {CODE} {text}" for line, text in hits if REJECTED in text]
+        if len(hits) < limit:
             out.append(
                 f"{rel}:1 {CODE} count fell to {len(hits)}; lower SLEEP_CEILING from {limit}"
             )

@@ -4,43 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import importlib.util
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
+from test.helpers.devtools import load
 from test.helpers.gates import Checkpoint, wait_event, wait_future, wait_thread_event
 
 ROOT = Path(__file__).resolve().parent.parent
-DEVTOOLS = ROOT / "devtools"
 TODAY = dt.date(2026, 11, 24)
 
 
-def _load(name: str) -> ModuleType:
-    """Load a devtools script by path; sys.path is restored and only devtools modules are dropped."""
-    saved_path = list(sys.path)
-    saved_modules = set(sys.modules)
-    sys.path.insert(0, str(DEVTOOLS))
-    try:
-        spec = importlib.util.spec_from_file_location(f"devtools_{name}", DEVTOOLS / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.path[:] = saved_path
-        for added in set(sys.modules) - saved_modules:
-            origin = getattr(sys.modules[added], "__file__", None)
-            if added == f"devtools_{name}" or (origin and Path(origin).parent == DEVTOOLS):
-                del sys.modules[added]
-
-
-sleepcheck = _load("sleepcheck")
+sleepcheck = load("sleepcheck")
 
 TEST_SOURCE = """
 import asyncio
@@ -123,6 +101,19 @@ def test_exception_marker_drops_the_site() -> None:
     marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-12-01, approved by Mitch Mitchell)"
     source = f"import time\ntime.sleep(1)  {marker}\n"
     assert sleepcheck.sites(source, False, TODAY) == []
+
+
+def test_rejected_exception_marker_fails_even_at_the_ceiling() -> None:
+    marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-11-01, approved by Mitch Mitchell)"
+    source = f"import time\ntime.sleep(1)  {marker}\n"
+    found = {"test/a.py": sleepcheck.sites(source, False, TODAY)}
+    out = sleepcheck.findings(found, {"test/a.py": 1})
+    assert len(out) == 1
+    assert out[0].startswith("test/a.py:2 ELK204 time.sleep(); wait on a gate or drive the clock")
+    assert "exception rejected: " in out[0]
+    assert sleepcheck.findings(found, {"test/a.py": 2})[-1] == (
+        "test/a.py:1 ELK204 count fell to 1; lower SLEEP_CEILING from 2"
+    )
 
 
 def test_repository_matches_sleep_ceiling() -> None:
