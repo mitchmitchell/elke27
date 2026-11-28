@@ -855,7 +855,8 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
         connecting.add_done_callback(lambda _t: order.append("connect finished"))
         await until(lambda: len(link.links) == 2)
         connecting.cancel()
-        await asyncio.sleep(0)
+        done, _ = await asyncio.wait({connecting}, timeout=0.2)
+        assert not done
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await connecting
