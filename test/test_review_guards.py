@@ -815,8 +815,10 @@ def test_noqa_counter_flags_a_file_level_header_and_an_upper_case_escape(tmp_pat
     module = tmp_path / "redact.py"
     module.write_text("# ruff: noqa: SLF001\nx = 1\ny = obj._x  # NOQA: SLF001\n", encoding="utf-8")
     keys = _noqa_keys("src/elke27_lib/redact.py", _comments(module))
-    assert keys == ["src/elke27_lib/redact.py:SLF001:file", "src/elke27_lib/redact.py:SLF001"]
-    assert not set(keys) <= NOQA_CEILING.keys()
+    assert set(keys) - NOQA_CEILING.keys() == {
+        "src/elke27_lib/redact.py:SLF001:file",
+        "src/elke27_lib/redact.py:SLF001",
+    }
 
 
 def test_no_new_noqa_for_private_access_or_broad_except() -> None:

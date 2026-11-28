@@ -117,7 +117,7 @@ GUARDS = "test/test_review_guards.py"
 NOQA = 'NOQA_CEILING: dict[str, int] = {\n    "src/elke27_lib/client.py:BLE001": 12,\n}\n'
 
 
-def test_new_inline_slf001_noqa_in_src_is_growth(tmp_path: Path) -> None:
+def test_noqa_ceiling_growth_is_a_finding(tmp_path: Path) -> None:
     """A new SLF001 escape in src shows up as NOQA_CEILING growth, at its entry."""
     grown = NOQA.replace("}", '    "src/elke27_lib/redact.py:SLF001": 1,\n}')
     found = ratchet.compare(
