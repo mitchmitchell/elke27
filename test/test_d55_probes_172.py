@@ -3,40 +3,18 @@
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import json
 import subprocess
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
-DEVTOOLS = Path(__file__).resolve().parent.parent / "devtools"
+from test.helpers.devtools import load
+
 TODAY = dt.date(2026, 11, 24)
 
 
-def _load(name: str) -> ModuleType:
-    """Load a devtools script by path; sys.path is restored and only devtools modules are dropped."""
-    saved_path = list(sys.path)
-    saved_modules = set(sys.modules)
-    sys.path.insert(0, str(DEVTOOLS))
-    try:
-        spec = importlib.util.spec_from_file_location(f"devtools_{name}", DEVTOOLS / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.path[:] = saved_path
-        for added in set(sys.modules) - saved_modules:
-            origin = getattr(sys.modules[added], "__file__", None)
-            if added == f"devtools_{name}" or (origin and Path(origin).parent == DEVTOOLS):
-                del sys.modules[added]
-
-
-diffcover = _load("diffcover")
+diffcover = load("diffcover")
 
 PATH = "src/elke27_lib/probe_mod.py"
 EXCEPTION = "-- only on a dead socket (expires 2026-12-01, approved by Mitch Mitchell)"
