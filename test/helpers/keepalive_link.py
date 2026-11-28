@@ -55,6 +55,7 @@ class PanelLink:
         self.on_disconnected: Callable[[Exception | None], None] | None = None
         self.on_idle: Callable[..., None] | None = None
         self.on_rx: Callable[[], None] | None = None
+        self.dispatched = 0
 
     def connect(self) -> session_mod.SessionInfo:
         """Complete the handshake, first waiting on ``connect_gate`` when one is set.
@@ -117,10 +118,14 @@ class PanelLink:
         return self.seq(index)
 
     def receive(self, msg: Mapping[str, Any]) -> None:
-        """Deliver one inbound message the way ``Session`` does: ``on_rx`` first."""
+        """Deliver one inbound message the way ``Session`` does: ``on_rx`` first.
+
+        Increments ``dispatched`` after the kernel has handled the message.
+        """
         assert self.on_rx is not None and self.on_message is not None
         self.on_rx()
         self.on_message(msg)
+        self.dispatched += 1
 
     def reply(self, index: int) -> None:
         self.receive({"seq": self.seq(index), "system": {"r_u_alive": {}}})
@@ -153,14 +158,8 @@ class KeepaliveLink:
     """When true, the next link's handshake raises ``SessionIOError``."""
     delays: list[float] = field(default_factory=list)
     """Delays passed to the keepalive sleep hook, in call order."""
-
-    async def pump(self, turns: int = 1) -> None:
-        """Let already-scheduled tasks run ``turns`` event-loop steps."""
-        loop = asyncio.get_running_loop()
-        for _ in range(max(0, turns)):
-            ev = asyncio.Event()
-            loop.call_soon(ev.set)
-            await ev.wait()
+    deadline_fired: list[asyncio.Event] = field(default_factory=list)
+    """Set when the matching ``schedule`` callback has run."""
 
     @property
     def session(self) -> PanelLink:
@@ -171,7 +170,16 @@ class KeepaliveLink:
         return self.kernel.keepalive_stats
 
     def schedule(self, delay: float, callback: Callable[[], None]) -> None:
-        self.deadlines.append((self.clock.now() + delay, callback))
+        ev = asyncio.Event()
+
+        def _fire() -> None:
+            try:
+                callback()
+            finally:
+                ev.set()
+
+        self.deadlines.append((self.clock.now() + delay, _fire))
+        self.deadline_fired.append(ev)
 
     def advance(self, dt: float) -> None:
         self.clock.advance(dt)

@@ -111,9 +111,10 @@
     no longer cancels the reply deadline of the command that is in flight, so
     that command times out instead of waiting forever.
   - Keepalive tests (#180): the public ``keepalive_link`` harness records each
-    delay passed to the keepalive sleep hook. Tests assert those delays (or that
-    no new delay was recorded) instead of counting event-loop yields to decide
-    whether a probe went out.
+    delay passed to the keepalive sleep hook, counts inbound dispatches, and
+    signals when a scheduled reply-timeout callback has run. Tests wait on those
+    signals, or on ``E27 keepalive armed`` not being logged after a failed
+    reconnect of an already-ended loop, instead of counting event-loop yields.
 
   Area Delay, Arm Night Stay Instant, Status Read Publication (0.6.0, 2026-11-17)
 

@@ -7,6 +7,7 @@ are started with ``request_link_check`` and outcomes come from ``keepalive_stats
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -125,7 +126,7 @@ async def test_unsent_probe_and_unrelated_inbound_does_not_count_reply_or_rtt(
     session = await link.connect()
     await link.check_link()
     session.receive({"seq": session.seq(0) + 99, "area": {"get_status": {"area_id": 1}}})
-    await link.pump()
+    await until(lambda: session.dispatched >= 1)
     assert link.stats.replies == 0
     assert link.stats.last_round_trip_s is None
     await _finished(link, "misses")
@@ -148,7 +149,7 @@ async def test_stale_reply_does_not_update_newer_outstanding_probe(
     assert link.stats.probe_timeouts == 1
     assert session.seq(1) != session.seq(0)
     session.reply(0)
-    await link.pump()
+    await until(lambda: session.dispatched >= 1)
     assert link.stats.replies == 0
     assert link.stats.last_round_trip_s is None
     session.confirm(1)
@@ -360,7 +361,7 @@ async def test_reconnect_with_a_written_probe_outstanding_does_not_count_it(
     new = await link.connect()
     await until(lambda: link.stats.probe_in_flight is False)
     old.reply(0)
-    await link.pump()
+    await until(lambda: old.dispatched >= 1)
     stats = link.stats
     assert stats.probes_sent == 1
     assert stats.replies == 0
@@ -544,6 +545,7 @@ async def test_cancelled_reconnect_keeps_probing_the_old_link(
 @pytest.mark.asyncio
 async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     link = keepalive_link(monkeypatch)
     old = await link.connect(max_missed=1)
@@ -553,11 +555,14 @@ async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     await until(lambda: len(old.disconnects) == 1)
     old.state = session_mod.SessionState.ACTIVE
     link.fail_connect = True
-    with pytest.raises(KernelError, match="Session connect failed"):
-        await link.connect()
+    with caplog.at_level(logging.DEBUG, logger="elke27_lib.kernel_loop"):
+        caplog.clear()
+        with pytest.raises(KernelError, match="Session connect failed"):
+            await link.connect()
+        armed = [rec for rec in caplog.records if "E27 keepalive armed" in rec.getMessage()]
+    assert armed == []
     slept = len(link.delays)
     link.kernel.request_link_check()
-    await link.pump(5)
     assert len(old.sent) == 1
     assert len(link.delays) == slept
     await link.kernel.close()
@@ -803,13 +808,15 @@ async def test_close_right_after_a_write_confirmation_returns(
     old = await link.connect()
     await link.check_link()
     old.confirm(0)
-    await link.pump(yields)
+    for _ in range(yields):
+        await asyncio.sleep(0)
     closing = asyncio.create_task(link.kernel.close())
     assert await _finishes_within(closing)
     assert link.stats.probe_in_flight is False
     assert old.cancelled == [old.seq(0)]
+    assert link.deadline_fired
     link.advance(TIMEOUT_S + 0.01)
-    await link.pump(5)
+    await until(lambda: link.deadline_fired[-1].is_set())
     assert link.stats.misses == 0
     assert link.stats.consecutive_missed == 0
 
@@ -822,6 +829,8 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
     peak = [0]
     release = asyncio.Event()
 
+    order: list[str] = []
+
     async def _sleep(_delay: float) -> None:
         active[0] += 1
         peak[0] = max(peak[0], active[0])
@@ -830,6 +839,7 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
         finally:
             await release.wait()
             active[0] -= 1
+            order.append("old loop stopped")
 
     link = keepalive_link(monkeypatch, sleep=_sleep)
     old = await link.connect()
@@ -842,16 +852,16 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
 
     async def _reconnect_cancelled_while_stopping() -> None:
         connecting = asyncio.create_task(link.connect())
-        try:
-            await until(lambda: len(link.links) == 2)
-            connecting.cancel()
-            await link.pump(5)
-            assert peak[0] == 1
-            assert not connecting.done()
-        finally:
-            release.set()
+        connecting.add_done_callback(lambda _t: order.append("connect finished"))
+        await until(lambda: len(link.links) == 2)
+        connecting.cancel()
+        await asyncio.sleep(0)
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await connecting
+        await until(lambda: "old loop stopped" in order and "connect finished" in order)
+        assert order == ["old loop stopped", "connect finished"]
+        assert peak[0] == 1
         assert not link.links[1].handshake_entered.is_set()
         await until(lambda: active[0] == 1)
         assert peak[0] == 1
