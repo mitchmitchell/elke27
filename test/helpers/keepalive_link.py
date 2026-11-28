@@ -151,6 +151,16 @@ class KeepaliveLink:
     """When set, the next link's handshake blocks until the event is set."""
     fail_connect: bool = False
     """When true, the next link's handshake raises ``SessionIOError``."""
+    delays: list[float] = field(default_factory=list)
+    """Delays passed to the keepalive sleep hook, in call order."""
+
+    async def pump(self, turns: int = 1) -> None:
+        """Let already-scheduled tasks run ``turns`` event-loop steps."""
+        loop = asyncio.get_running_loop()
+        for _ in range(max(0, turns)):
+            ev = asyncio.Event()
+            loop.call_soon(ev.set)
+            await ev.wait()
 
     @property
     def session(self) -> PanelLink:
@@ -216,8 +226,14 @@ def keepalive_link(
 ) -> KeepaliveLink:
     clock = MonotonicTestClock(start)
     link_ref: list[KeepaliveLink] = []
+    delays: list[float] = []
+
+    async def _record(delay: float) -> None:
+        delays.append(delay)
+        await sleep(delay)
+
     hooks = KeepaliveTestHooks(
-        sleep=sleep,
+        sleep=_record,
         schedule_reply_timeout=lambda d, cb: link_ref[0].schedule(d, cb),
         send_wait_s=send_wait_s,
     )
@@ -229,7 +245,7 @@ def keepalive_link(
     )
     monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
     kernel.requests.register(("system", "r_u_alive"), probe_builder or dict)
-    link_ref.append(KeepaliveLink(monkeypatch, clock, kernel, fail_sends))
+    link_ref.append(KeepaliveLink(monkeypatch, clock, kernel, fail_sends, delays=delays))
     return link_ref[0]
 
 

@@ -125,7 +125,7 @@ async def test_unsent_probe_and_unrelated_inbound_does_not_count_reply_or_rtt(
     session = await link.connect()
     await link.check_link()
     session.receive({"seq": session.seq(0) + 99, "area": {"get_status": {"area_id": 1}}})
-    await asyncio.sleep(0)
+    await link.pump()
     assert link.stats.replies == 0
     assert link.stats.last_round_trip_s is None
     await _finished(link, "misses")
@@ -148,7 +148,7 @@ async def test_stale_reply_does_not_update_newer_outstanding_probe(
     assert link.stats.probe_timeouts == 1
     assert session.seq(1) != session.seq(0)
     session.reply(0)
-    await asyncio.sleep(0)
+    await link.pump()
     assert link.stats.replies == 0
     assert link.stats.last_round_trip_s is None
     session.confirm(1)
@@ -360,7 +360,7 @@ async def test_reconnect_with_a_written_probe_outstanding_does_not_count_it(
     new = await link.connect()
     await until(lambda: link.stats.probe_in_flight is False)
     old.reply(0)
-    await asyncio.sleep(0)
+    await link.pump()
     stats = link.stats
     assert stats.probes_sent == 1
     assert stats.replies == 0
@@ -499,10 +499,11 @@ async def test_failed_reconnect_keeps_probing_the_old_link_with_its_settings(
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect(max_missed=3, interval_s=1.0, timeout_s=TIMEOUT_S * 4)
+    slept = len(link.delays)
     link.clock.advance(2.0)
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await until(lambda: len(link.delays) > slept or len(old.sent) >= 1)
     assert old.sent == []
+    assert link.delays[-1] == pytest.approx(IDLE_INTERVAL_S - 2.0, abs=0.05)
     link.kernel.request_link_check()
     await until(lambda: len(old.sent) >= 1)
     old.confirm(0)
@@ -554,10 +555,11 @@ async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect()
+    slept = len(link.delays)
     link.kernel.request_link_check()
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await link.pump(5)
     assert len(old.sent) == 1
+    assert len(link.delays) == slept
     await link.kernel.close()
 
 
@@ -801,15 +803,13 @@ async def test_close_right_after_a_write_confirmation_returns(
     old = await link.connect()
     await link.check_link()
     old.confirm(0)
-    for _ in range(yields):
-        await asyncio.sleep(0)
+    await link.pump(yields)
     closing = asyncio.create_task(link.kernel.close())
     assert await _finishes_within(closing)
     assert link.stats.probe_in_flight is False
     assert old.cancelled == [old.seq(0)]
     link.advance(TIMEOUT_S + 0.01)
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await link.pump(5)
     assert link.stats.misses == 0
     assert link.stats.consecutive_missed == 0
 
@@ -845,8 +845,7 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
         try:
             await until(lambda: len(link.links) == 2)
             connecting.cancel()
-            for _ in range(20):
-                await asyncio.sleep(0)
+            await link.pump(5)
             assert peak[0] == 1
             assert not connecting.done()
         finally:
