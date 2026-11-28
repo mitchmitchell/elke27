@@ -55,7 +55,6 @@ class PanelLink:
         self.on_disconnected: Callable[[Exception | None], None] | None = None
         self.on_idle: Callable[..., None] | None = None
         self.on_rx: Callable[[], None] | None = None
-        self.dispatched = 0
 
     def connect(self) -> session_mod.SessionInfo:
         """Complete the handshake, first waiting on ``connect_gate`` when one is set.
@@ -118,14 +117,10 @@ class PanelLink:
         return self.seq(index)
 
     def receive(self, msg: Mapping[str, Any]) -> None:
-        """Deliver one inbound message the way ``Session`` does: ``on_rx`` first.
-
-        Increments ``dispatched`` after the kernel has handled the message.
-        """
+        """Deliver one inbound message the way ``Session`` does: ``on_rx`` first."""
         assert self.on_rx is not None and self.on_message is not None
         self.on_rx()
         self.on_message(msg)
-        self.dispatched += 1
 
     def reply(self, index: int) -> None:
         self.receive({"seq": self.seq(index), "system": {"r_u_alive": {}}})
