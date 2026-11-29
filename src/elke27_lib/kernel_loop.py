@@ -47,7 +47,6 @@ _CONNECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 _P = ParamSpec("_P")
 
-
 from . import discovery
 from . import linking_thread as linking
 from . import session_thread as session_mod
@@ -93,12 +92,7 @@ RequestBuilder = Callable[..., Mapping[str, Any] | bool]  # returns payload dict
 # Session setup failures where the panel refused HELLO; hello.py logs them at
 # WARNING, so the client does not also report a lost connection (#61).
 _HELLO_REFUSAL_ERRORS = (E27HelloNoSession, E27HelloRejected, E27HelloLinkRequired)
-
-
-def _superseded_message(host: str, port: int) -> str:
-    return f"Session connect for {host}:{port} was closed or superseded before it was installed."
-
-
+_SUPERSEDED = "Session connect was closed or superseded before it was installed."
 _DISPATCH_LISTENER_CALLBACK_FAILURES = (
     AttributeError,
     RuntimeError,
@@ -681,6 +675,8 @@ class E27Kernel:
         attempt = object()
         self._attempt = attempt
         await asyncio.to_thread(self.load_features_blocking, None)
+        if self._attempt is not attempt:
+            raise KernelError(_SUPERSEDED)
         self._loop = asyncio.get_running_loop()
         self._loop_thread_id = threading.get_ident()
         loop = self._loop
@@ -730,7 +726,7 @@ class E27Kernel:
         self._owner = None
         await self._release_session("connect", announce_if_lost=False)
         if self._attempt is not attempt:
-            raise KernelError(_superseded_message(host, port))
+            raise KernelError(_SUPERSEDED)
         self._closed_explicitly = False
         s = session_mod.Session(cfg=cfg, client_identity=client_identity, link_key_hex=link_key_hex)
         s.wire_log_suppress_seqs = self._raw_passthrough_seqs
@@ -776,7 +772,7 @@ class E27Kernel:
             self._disown(s)
             await self._close_session(s)
             if superseded:
-                raise KernelError(_superseded_message(host, port))
+                raise KernelError(_SUPERSEDED)
             raise KernelError(
                 f"Session connect completed but session.state is {s.state!r}, not ACTIVE."
             )

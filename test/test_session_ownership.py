@@ -498,3 +498,66 @@ async def test_a_close_cancelled_while_it_joins_returns_only_once_the_link_is_cl
     await first
     assert state_when_cancelled == [DISCONNECTED]
     assert events == [(False, "closed")]
+
+
+def _hold_first_features_load(
+    monkeypatch: pytest.MonkeyPatch, link: KeepaliveLink
+) -> tuple[threading.Event, threading.Event]:
+    """Block only the first ``load_features_blocking`` call until the gate is set."""
+    entered = threading.Event()
+    gate = threading.Event()
+    calls: list[object] = []
+
+    def _load_features(_modules: object = None) -> None:
+        calls.append(_modules)
+        if len(calls) == 1:
+            entered.set()
+            gate.wait(timeout=5.0)
+
+    monkeypatch.setattr(link.kernel, "load_features_blocking", _load_features)
+    return entered, gate
+
+
+@pytest.mark.asyncio
+async def test_a_connect_superseded_while_features_load_leaves_the_newer_session_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    entered, gate = _hold_first_features_load(monkeypatch, link)
+    first = asyncio.create_task(link.connect())
+    await until(entered.is_set)
+    second = await link.connect()
+    gate.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await first
+    assert link.links == [second]
+    assert second.state is ACTIVE
+    assert link.kernel.state.panel.connected is True
+    assert events == [(True, None)]
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_a_connect_superseded_while_features_load_leaves_the_newer_handshake_owned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    entered, gate = _hold_first_features_load(monkeypatch, link)
+    first = asyncio.create_task(link.connect())
+    await until(entered.is_set)
+    handshake = threading.Event()
+    link.connect_gate = handshake
+    second_connect = asyncio.create_task(link.connect())
+    await until(lambda: len(link.links) == 1 and link.links[0].handshake_entered.is_set())
+    gate.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await first
+    handshake.set()
+    second = await second_connect
+    assert second.state is ACTIVE
+    second.drop()
+    assert link.kernel.state.panel.connected is False
+    assert events == [(True, None), (False, None)]
+    await link.kernel.close()
