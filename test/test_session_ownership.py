@@ -1,0 +1,273 @@
+"""One live session per kernel (PR A of the #78 rework), through public paths.
+
+Each kernel runs on the ``keepalive_link`` harness: links are opened with
+``E27Kernel.connect``, the panel side is played with ``PanelLink.receive``,
+``drop`` and ``confirm``, and outcomes are read from link state, the kernel's
+connection events and ``keepalive_stats``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+
+import pytest
+
+from elke27_lib import session_thread as session_mod
+from elke27_lib.events import ConnectionStateChanged, Event
+from elke27_lib.kernel_loop import KernelError
+from test.helpers.keepalive_link import (
+    TIMEOUT_S,
+    KeepaliveLink,
+    PanelLink,
+    keepalive_link,
+    until,
+)
+
+ACTIVE = session_mod.SessionState.ACTIVE
+DISCONNECTED = session_mod.SessionState.DISCONNECTED
+
+
+def _record_connection_events(link: KeepaliveLink) -> list[tuple[bool, str | None]]:
+    seen: list[tuple[bool, str | None]] = []
+
+    def _record(evt: Event) -> None:
+        assert isinstance(evt, ConnectionStateChanged)
+        seen.append((evt.connected, evt.reason))
+
+    link.kernel.subscribe(_record, kinds=[ConnectionStateChanged.KIND])
+    return seen
+
+
+def _queue_awaited_request(link: KeepaliveLink) -> int:
+    kernel = link.kernel
+    seq = kernel.next_seq()
+    kernel.send_request_with_seq(
+        seq,
+        "system",
+        "r_u_alive",
+        {},
+        pending=True,
+        opaque=None,
+        expected_route=("system", "r_u_alive"),
+        expects_reply=False,
+    )
+    return seq
+
+
+@pytest.mark.asyncio
+async def test_second_connect_closes_the_first_session_before_the_new_one_comes_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    old = await link.connect()
+    new = await link.connect()
+    assert old.state is DISCONNECTED
+    assert new.state is ACTIVE
+    assert events == [(True, None), (False, "closed"), (True, None)]
+    await link.kernel.close()
+    assert new.state is DISCONNECTED
+    assert link.kernel.state.panel.connected is False
+
+
+@pytest.mark.asyncio
+async def test_old_link_drop_after_a_reconnect_leaves_the_new_session_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    new = await link.connect()
+    events = _record_connection_events(link)
+    _queue_awaited_request(link)
+    old.drop()
+    assert link.kernel.state.panel.connected is True
+    assert link.kernel.dispatcher.pending_count() == 1
+    assert events == []
+    assert new.disconnects == []
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_old_link_messages_after_a_reconnect_change_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    await link.connect()
+    seq = _queue_awaited_request(link)
+    old.receive({"seq": seq, "system": {"r_u_alive": {}}})
+    assert link.kernel.dispatcher.pending_count() == 1
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_old_link_traffic_after_a_reconnect_does_not_rescue_the_new_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect(max_missed=1)
+    new = await link.connect(max_missed=1)
+    await link.check_link()
+    new.confirm(0)
+    link.clock.advance(0.1)
+    old.receive({"seq": 0, "area": {"get_status": {"area_id": 1}}})
+    link.advance(TIMEOUT_S + 0.01)
+    await until(lambda: len(new.disconnects) == 1)
+    stats = link.stats
+    assert stats.probe_timeouts == 1
+    assert stats.rescued == 0
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_close_during_connect_installs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    gate = threading.Event()
+    link.connect_gate = gate
+    connecting = asyncio.create_task(link.connect())
+    await until(lambda: len(link.links) == 1 and link.links[0].handshake_entered.is_set())
+    await link.kernel.close()
+    gate.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await connecting
+    attempt = link.links[0]
+    assert attempt.state is DISCONNECTED
+    assert link.kernel.state.panel.connected is False
+    assert events == []
+    link.kernel.request_link_check()
+    assert attempt.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_connect_is_closed_and_the_newer_one_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    gate = threading.Event()
+    link.connect_gate = gate
+    first = asyncio.create_task(link.connect())
+    await until(lambda: len(link.links) == 1 and link.links[0].handshake_entered.is_set())
+    second = await link.connect()
+    gate.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await first
+    assert link.links[0].state is DISCONNECTED
+    assert second.state is ACTIVE
+    assert link.kernel.state.panel.connected is True
+    link.links[0].drop()
+    assert link.kernel.state.panel.connected is True
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_that_does_not_reach_active_is_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _handshake_without_active(self: PanelLink) -> session_mod.SessionInfo:
+        self.handshake_entered.set()
+        return self.info
+
+    monkeypatch.setattr(PanelLink, "connect", _handshake_without_active)
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    with pytest.raises(KernelError, match="not ACTIVE"):
+        await link.connect()
+    await link.kernel.close()
+    assert events == []
+    assert link.kernel.state.panel.connected is False
+
+
+@pytest.mark.asyncio
+async def test_failed_replace_leaves_the_kernel_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    events = _record_connection_events(link)
+    link.fail_connect = True
+    with pytest.raises(KernelError, match="Session connect failed"):
+        await link.connect()
+    assert old.state is DISCONNECTED
+    assert link.kernel.state.panel.connected is False
+    assert events == [(False, "closed")]
+    link.kernel.request_link_check()
+    assert old.sent == []
+    assert link.links[1].sent == []
+    link.links[1].receive({"seq": 0, "session_id": 4242})
+    assert link.kernel.state.panel.session_id != 4242
+    await link.kernel.close()
+    assert events == [(False, "closed")]
+
+
+@pytest.mark.asyncio
+async def test_reconnect_after_a_link_drop_reports_the_drop_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    events = _record_connection_events(link)
+    old.drop()
+    new = await link.connect()
+    assert old.state is DISCONNECTED
+    assert new.state is ACTIVE
+    assert events == [(False, None), (True, None)]
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_connect_leaves_no_installed_or_live_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    events = _record_connection_events(link)
+    gate = threading.Event()
+    link.connect_gate = gate
+    connecting = asyncio.create_task(link.connect())
+    await until(lambda: len(link.links) == 2 and link.links[1].handshake_entered.is_set())
+    connecting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    gate.set()
+    orphan = link.links[1]
+    await until(lambda: orphan.state is DISCONNECTED)
+    assert old.state is DISCONNECTED
+    assert link.kernel.state.panel.connected is False
+    orphan.drop()
+    orphan.receive({"seq": 0, "session_id": 4242})
+    assert link.kernel.state.panel.session_id != 4242
+    assert events == [(False, "closed")]
+    link.kernel.request_link_check()
+    assert orphan.sent == []
+    assert old.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["close", "reconnect"])
+async def test_a_frame_the_link_delivers_while_it_closes_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    real_close = PanelLink.close
+
+    def _close_after_a_last_frame(self: PanelLink) -> None:
+        if self.state is ACTIVE:
+            self.receive({"seq": 0, "session_id": 4242, "zone": {"status": {"zone_id": 1}}})
+        real_close(self)
+
+    monkeypatch.setattr(PanelLink, "close", _close_after_a_last_frame)
+    link = keepalive_link(monkeypatch)
+    handled: list[object] = []
+    link.kernel.register_handler(("zone", "status"), lambda msg, _ctx: handled.append(msg) or True)
+    old = await link.connect()
+    if how == "close":
+        await link.kernel.close()
+    else:
+        await link.connect()
+    assert old.state is DISCONNECTED
+    assert handled == []
+    assert link.kernel.state.panel.session_id != 4242
+    await link.kernel.close()

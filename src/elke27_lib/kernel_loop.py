@@ -36,6 +36,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import (
     Any,
+    ParamSpec,
     cast,
 )
 
@@ -44,6 +45,7 @@ LOG = logging.getLogger(__name__)
 _CONNECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="e27-connect"
 )
+_P = ParamSpec("_P")
 
 from . import discovery
 from . import linking_thread as linking
@@ -362,6 +364,7 @@ class E27Kernel:
     _log: logging.Logger
     now: Callable[[], float]
     _session: session_mod.Session | None
+    _owner: session_mod.Session | None
     state: PanelState
     dispatcher: Dispatcher
     requests: RequestRegistry
@@ -454,6 +457,7 @@ class E27Kernel:
 
         # Kernel-owned components
         self._session = None
+        self._owner = None
         self.state = PanelState()
         self.dispatcher = Dispatcher()
         self.requests = RequestRegistry()
@@ -653,6 +657,13 @@ class E27Kernel:
         """
         E27Kernel.connect accepts E27LinkKeys and client_identity, creates/stores a session.Session, performs HELLO,
         and returns the session state (confirming ACTIVE).
+
+        Any prior session is torn down first, through the same teardown as
+        ``close()``; when the new attempt then fails, the kernel stays closed. The
+        new session owns the kernel from the start of its handshake, and only the
+        owner's callbacks change kernel state. It is installed only when it is
+        ACTIVE and still the owner; otherwise it is closed and ``KernelError`` is
+        raised.
         """
         self._refuse_inside_keepalive_task("connect")
         await asyncio.to_thread(self.load_features_blocking, None)
@@ -702,50 +713,60 @@ class E27Kernel:
         )
         cfg = replace(cfg, keepalive_enabled=False)
 
+        self._owner = None
+        await self._release_session("connect", announce_if_lost=False)
         self._closed_explicitly = False
         s = session_mod.Session(cfg=cfg, client_identity=client_identity, link_key_hex=link_key_hex)
         s.wire_log_suppress_seqs = self._raw_passthrough_seqs
         s.bind_loop(loop)
 
-        # Wire callbacks before connecting so HELLO path can report, if needed.
-        s.on_message = self._on_message
-        s.on_disconnected = self._on_session_disconnected
-        s.on_idle = self._on_idle
-        s.on_rx = self._note_rx_on_receive_thread
+        self._owner = s
+        s.on_message = self._while_owner(s, self._on_message)
+        s.on_disconnected = self._while_owner(s, self._on_session_disconnected)
+        s.on_idle = self._while_owner(s, self._on_idle)
+        s.on_rx = self._while_owner(s, self._note_rx_on_receive_thread)
 
         def _do_connect_sync() -> session_mod.SessionInfo:
             return s.connect()
 
-        keepalive_was_running = self._keepalive_task is not None and not self._keepalive_task.done()
+        connect_cf: concurrent.futures.Future[session_mod.SessionInfo] = _CONNECT_EXECUTOR.submit(
+            _do_connect_sync
+        )
         try:
-            await self._stop_keepalive_and_wait()
-            connect_cf: concurrent.futures.Future[session_mod.SessionInfo] = (
-                _CONNECT_EXECUTOR.submit(_do_connect_sync)
-            )
-            try:
-                await asyncio.wrap_future(connect_cf, loop=loop)
-            except asyncio.CancelledError:
+            await asyncio.wrap_future(connect_cf, loop=loop)
+        except asyncio.CancelledError:
+            self._disown(s)
 
-                def _close_after_connect(
-                    _cf: concurrent.futures.Future[session_mod.SessionInfo],
-                ) -> None:
-                    def _close() -> None:
-                        with contextlib.suppress(Exception):
-                            s.close()
-
-                    try:
-                        loop.call_soon_threadsafe(_close)
-                    except RuntimeError:
+            def _close_after_connect(
+                _cf: concurrent.futures.Future[session_mod.SessionInfo],
+            ) -> None:
+                def _close() -> None:
+                    with contextlib.suppress(Exception):
                         s.close()
 
-                connect_cf.add_done_callback(_close_after_connect)
-                raise
-            except Exception as e:
-                raise KernelError(f"Session connect failed for {host}:{port}: {e}") from e
-        except BaseException:
-            if keepalive_was_running:
-                self._start_keepalive()
+                try:
+                    loop.call_soon_threadsafe(_close)
+                except RuntimeError:
+                    s.close()
+
+            connect_cf.add_done_callback(_close_after_connect)
             raise
+        except Exception as e:
+            self._disown(s)
+            raise KernelError(f"Session connect failed for {host}:{port}: {e}") from e
+
+        if self._owner is not s or s.state != session_mod.SessionState.ACTIVE:
+            superseded = self._owner is not s
+            self._disown(s)
+            await asyncio.to_thread(s.close)
+            if superseded:
+                raise KernelError(
+                    f"Session connect for {host}:{port} was closed or superseded before it "
+                    "was installed."
+                )
+            raise KernelError(
+                f"Session connect completed but session.state is {s.state!r}, not ACTIVE."
+            )
 
         self._session = s
         self._reset_outbound_send_tracking()
@@ -756,11 +777,6 @@ class E27Kernel:
             self._keepalive_timeout_s,
             self._keepalive_max_missed,
         ) = keepalive_settings
-
-        if s.state != session_mod.SessionState.ACTIVE:
-            raise KernelError(
-                f"Session connect completed but session.state is {s.state!r}, not ACTIVE."
-            )
 
         s.enable_outbound_queue(
             loop=self._loop,
@@ -826,9 +842,43 @@ class E27Kernel:
     async def close(self) -> None:
         """Close any active session. Idempotent.
 
+        Revokes session ownership first, so neither the closed session nor a
+        ``connect()`` still in flight can change kernel state afterwards; that
+        ``connect()`` closes its session and raises instead of installing it.
         Stops the keepalive loop and waits for it, and any probe it was running,
         to finish before the session is closed. Raises ``KernelError`` when called
         from inside the keepalive task.
+        """
+        self._owner = None
+        await self._release_session("close", announce_if_lost=True)
+
+    def _while_owner(
+        self, s: session_mod.Session, callback: Callable[_P, None]
+    ) -> Callable[_P, None]:
+        """Wrap a callback of session ``s`` so it runs only while ``s`` owns the kernel."""
+
+        def _gated(*args: _P.args, **kwargs: _P.kwargs) -> None:
+            if s is self._owner:
+                callback(*args, **kwargs)
+
+        return _gated
+
+    def _disown(self, s: session_mod.Session) -> None:
+        """Drop ownership when ``s`` still holds it."""
+        if self._owner is s:
+            self._owner = None
+
+    async def _release_session(self, caller: str, *, announce_if_lost: bool) -> None:
+        """Tear down the installed session: the one teardown ``close()`` and
+        ``connect()`` share.
+
+        Stops keepalive and waits for it, zeroes the miss count, fails pending
+        commands, closes the session and reports ``connected=False`` with reason
+        ``closed``. When the session was already reported lost, that report is
+        sent only if ``announce_if_lost`` is true, so a reconnect after a link
+        drop does not report the drop twice. A cancellation that arrives while
+        keepalive stops is held until the session is closed and then raised, so
+        no revoked session is left installed.
         """
         close_exc = (
             KernelError("Kernel closed.")
@@ -839,14 +889,19 @@ class E27Kernel:
             self._fail_all_pending_commands(close_exc)
             self._cancel_all_transport_retry_timers()
             return
-        self._refuse_inside_keepalive_task("close")
-        await self._stop_keepalive_and_wait()
+        self._refuse_inside_keepalive_task(caller)
+        cancelled: asyncio.CancelledError | None = None
+        try:
+            await self._stop_keepalive_and_wait()
+        except asyncio.CancelledError as exc:
+            cancelled = exc
         self._keepalive_missed = 0
         self._fail_all_pending_commands(close_exc)
         self._cancel_all_transport_retry_timers()
 
         s = self._session
         self._session = None
+        announce = announce_if_lost or self.state.panel.connected
         self._closing = True
         self._closed_explicitly = True
         self.state.panel.connected = False
@@ -865,7 +920,10 @@ class E27Kernel:
             self._log.warning("E27Kernel.close(): session close failed: %s", e, exc_info=True)
         finally:
             self._closing = False
-            self._emit_connection_state(connected=False, reason="closed")
+            if announce:
+                self._emit_connection_state(connected=False, reason="closed")
+        if cancelled is not None:
+            raise cancelled
 
     def _start_keepalive(self) -> None:
         if self._loop is None:

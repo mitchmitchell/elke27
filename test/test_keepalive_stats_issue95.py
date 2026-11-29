@@ -491,7 +491,7 @@ async def test_connect_from_inside_the_keepalive_task_fails_loudly(
 
 
 @pytest.mark.asyncio
-async def test_failed_reconnect_keeps_probing_the_old_link_with_its_settings(
+async def test_failed_reconnect_closes_the_old_link_and_stops_probing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     link = keepalive_link(monkeypatch)
@@ -499,24 +499,17 @@ async def test_failed_reconnect_keeps_probing_the_old_link_with_its_settings(
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect(max_missed=3, interval_s=1.0, timeout_s=TIMEOUT_S * 4)
+    assert old.state is session_mod.SessionState.DISCONNECTED
     link.clock.advance(2.0)
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert old.sent == []
     link.kernel.request_link_check()
-    await until(lambda: len(old.sent) >= 1)
-    old.confirm(0)
-    link.advance(TIMEOUT_S + 0.01)
-    await _finished(link, "misses")
-    stats = link.stats
-    assert stats.probe_timeouts == 1
-    assert len(old.disconnects) == 1
-    assert len(old.sent) == 1
+    assert old.sent == []
+    assert link.links[1].sent == []
+    assert link.stats.probe_in_flight is False
     await link.kernel.close()
 
 
 @pytest.mark.asyncio
-async def test_cancelled_reconnect_keeps_probing_the_old_link(
+async def test_cancelled_reconnect_has_already_closed_the_old_link(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     link = keepalive_link(monkeypatch)
@@ -529,13 +522,9 @@ async def test_cancelled_reconnect_keeps_probing_the_old_link(
     with pytest.raises(asyncio.CancelledError):
         await connecting
     gate.set()
+    assert old.state is session_mod.SessionState.DISCONNECTED
     link.kernel.request_link_check()
-    await until(lambda: len(old.sent) >= 1)
-    old.confirm(0)
-    link.advance(0.1)
-    old.reply(0)
-    await _finished(link, "replies")
-    assert link.stats.last_round_trip_s == pytest.approx(0.1)
+    assert old.sent == []
     assert link.links[1].sent == []
     await link.kernel.close()
 
@@ -558,26 +547,6 @@ async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     for _ in range(20):
         await asyncio.sleep(0)
     assert len(old.sent) == 1
-    await link.kernel.close()
-
-
-@pytest.mark.asyncio
-async def test_reconnect_cancelled_while_the_old_loop_stops_keeps_probing_the_old_link(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    link = keepalive_link(monkeypatch)
-    old = await link.connect()
-    await link.check_link()
-    connecting = asyncio.create_task(link.connect())
-    await until(lambda: len(link.links) == 2)
-    connecting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await connecting
-    assert not link.links[1].handshake_entered.is_set()
-    assert old.cancelled == [old.seq(0)]
-    link.kernel.request_link_check()
-    await until(lambda: len(old.sent) >= 2)
-    assert link.stats.probe_in_flight is True
     await link.kernel.close()
 
 
@@ -640,18 +609,15 @@ def _queue_tracked_requests(link: KeepaliveLink) -> tuple[int, int]:
 
 
 @pytest.mark.asyncio
-async def test_failed_reconnect_keeps_the_old_sessions_request_tracking(
+async def test_failed_reconnect_drops_the_old_sessions_request_tracking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     link = keepalive_link(monkeypatch)
-    old = await link.connect()
-    sent_seq, reply_seq = _queue_tracked_requests(link)
+    await link.connect()
+    _sent_seq, _reply_seq = _queue_tracked_requests(link)
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect()
-    assert link.kernel.was_request_sent(sent_seq)
-    assert link.kernel.dispatcher.pending_count() == 1
-    old.receive({"seq": reply_seq, "system": {"r_u_alive": {}}})
     assert link.kernel.dispatcher.pending_count() == 0
     await link.kernel.close()
 
@@ -700,7 +666,7 @@ async def test_refused_connect_inside_the_keepalive_task_keeps_request_tracking(
 
 
 @pytest.mark.asyncio
-async def test_misses_before_a_failed_reconnect_still_count(
+async def test_failed_reconnect_starts_the_miss_count_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     link = keepalive_link(monkeypatch)
@@ -712,14 +678,9 @@ async def test_misses_before_a_failed_reconnect_still_count(
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect(max_missed=2)
-    assert link.stats.consecutive_missed == 1
+    assert link.stats.consecutive_missed == 0
+    assert link.stats.misses == 1
     assert old.disconnects == []
-    link.kernel.request_link_check()
-    await until(lambda: len(old.sent) >= 3)
-    old.confirm(2)
-    link.advance(TIMEOUT_S + 0.01)
-    await until(lambda: len(old.disconnects) == 1)
-    assert link.stats.consecutive_missed == 2
     await link.kernel.close()
 
 
@@ -744,7 +705,6 @@ async def test_cancelled_reconnect_keeps_the_cancel_message(
     connecting.cancel("operator stop")
     with pytest.raises(asyncio.CancelledError):
         await connecting
-    assert not link.links[1].handshake_entered.is_set()
     assert seen == ["operator stop"]
     await link.kernel.close()
 
@@ -815,11 +775,12 @@ async def test_close_right_after_a_write_confirmation_returns(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restarting(
+async def test_reconnect_cancelled_while_a_slow_loop_stops_still_closes_the_old_link(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     active = [0]
     peak = [0]
+    stopping = asyncio.Event()
     release = asyncio.Event()
 
     async def _sleep(_delay: float) -> None:
@@ -828,6 +789,7 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
         try:
             await asyncio.Event().wait()
         finally:
+            stopping.set()
             await release.wait()
             active[0] -= 1
 
@@ -838,23 +800,27 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
     link.kernel.request_link_check()
     await until(lambda: active[0] == 1)
     release.clear()
+    stopping.clear()
     peak[0] = 1
+    old.state = session_mod.SessionState.ACTIVE
 
     async def _reconnect_cancelled_while_stopping() -> None:
         connecting = asyncio.create_task(link.connect())
         try:
-            await until(lambda: len(link.links) == 2)
-            connecting.cancel()
+            await until(stopping.is_set)
+            connecting.cancel("operator stop")
             for _ in range(20):
                 await asyncio.sleep(0)
             assert peak[0] == 1
             assert not connecting.done()
         finally:
             release.set()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError, match="operator stop"):
             await connecting
-        assert not link.links[1].handshake_entered.is_set()
-        await until(lambda: active[0] == 1)
+        assert len(link.links) == 1
+        assert old.state is session_mod.SessionState.DISCONNECTED
+        assert link.kernel.state.panel.connected is False
+        assert active[0] == 0
         assert peak[0] == 1
         await link.kernel.close()
 
