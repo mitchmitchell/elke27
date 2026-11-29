@@ -13,10 +13,14 @@ import threading
 
 import pytest
 
+from elke27_lib import linking_thread as linking
 from elke27_lib import session_thread as session_mod
 from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import KernelError
 from test.helpers.keepalive_link import (
+    IDENTITY,
+    IDLE_INTERVAL_S,
+    KEYS,
     TIMEOUT_S,
     KeepaliveLink,
     PanelLink,
@@ -182,6 +186,25 @@ async def test_connect_that_does_not_reach_active_is_not_installed(
 
 
 @pytest.mark.asyncio
+async def test_a_failing_close_of_a_session_not_installed_still_reports_why(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _handshake_without_active(self: PanelLink) -> session_mod.SessionInfo:
+        self.handshake_entered.set()
+        return self.info
+
+    def _close_fails(_self: PanelLink) -> None:
+        raise OSError("socket close failed")
+
+    monkeypatch.setattr(PanelLink, "connect", _handshake_without_active)
+    monkeypatch.setattr(PanelLink, "close", _close_fails)
+    link = keepalive_link(monkeypatch)
+    with pytest.raises(KernelError, match="not ACTIVE"):
+        await link.connect()
+    assert link.kernel.state.panel.connected is False
+
+
+@pytest.mark.asyncio
 async def test_failed_replace_leaves_the_kernel_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -271,3 +294,207 @@ async def test_a_frame_the_link_delivers_while_it_closes_changes_nothing(
     assert handled == []
     assert link.kernel.state.panel.session_id != 4242
     await link.kernel.close()
+
+
+class _SlowStop:
+    """A keepalive sleep that, once cancelled, holds the loop until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.active = 0
+        self.stopping = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def sleep(self, _delay: float) -> None:
+        self.active += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.stopping.set()
+            await self.release.wait()
+            self.active -= 1
+
+
+async def _slow_stopping_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[KeepaliveLink, _SlowStop, PanelLink]:
+    """A connected link whose keepalive loop sits in a sleep that stops slowly."""
+    slow = _SlowStop()
+    link = keepalive_link(monkeypatch, sleep=slow.sleep)
+    old = await link.connect()
+    old.state = DISCONNECTED
+    slow.release.set()
+    link.kernel.request_link_check()
+    await until(lambda: slow.active == 1)
+    slow.release.clear()
+    slow.stopping.clear()
+    old.state = ACTIVE
+    return link, slow, old
+
+
+def _identity_noting(reached: asyncio.Event) -> linking.E27Identity:
+    """An identity that sets ``reached`` when ``connect()`` checks it, the last step
+    before the replace teardown."""
+
+    class _Noting(linking.E27Identity):
+        def __getattribute__(self, name: str) -> object:
+            if name == "sn":
+                reached.set()
+            return super().__getattribute__(name)
+
+    return _Noting(IDENTITY.mn, IDENTITY.sn, IDENTITY.fwver, IDENTITY.hwver, IDENTITY.osver)
+
+
+async def _connect_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
+    cfg = session_mod.SessionConfig(
+        host="198.51.100.1",
+        port=1,
+        keepalive_enabled=True,
+        keepalive_interval_s=IDLE_INTERVAL_S,
+        keepalive_timeout_s=TIMEOUT_S,
+        keepalive_max_missed=1,
+    )
+    await link.kernel.connect(KEYS, session_config=cfg, client_identity=_identity_noting(reached))
+
+
+async def _close_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
+    reached.set()
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_two_overlapping_closes_both_return_and_report_closed_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    events = _record_connection_events(link)
+    first = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    reached = asyncio.Event()
+    second = asyncio.create_task(_close_noting(link, reached))
+    await until(reached.is_set)
+    slow.release.set()
+    await first
+    await second
+    assert old.state is DISCONNECTED
+    assert events == [(False, "closed")]
+
+
+@pytest.mark.asyncio
+async def test_connect_overlapping_a_close_comes_up_with_nothing_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    events = _record_connection_events(link)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    reached = asyncio.Event()
+    connecting = asyncio.create_task(_connect_noting(link, reached))
+    await until(reached.is_set)
+    slow.release.set()
+    await closing
+    await connecting
+    new = link.links[-1]
+    assert old.state is DISCONNECTED
+    assert new is not old
+    assert new.state is ACTIVE
+    assert link.kernel.state.panel.connected is True
+    assert events == [(False, "closed"), (True, None)]
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_connect_overlapping_a_connect_supersedes_it_and_closes_the_old_link_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    events = _record_connection_events(link)
+    first = asyncio.create_task(link.connect())
+    await until(slow.stopping.is_set)
+    reached = asyncio.Event()
+    second = asyncio.create_task(_connect_noting(link, reached))
+    await until(reached.is_set)
+    slow.release.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await first
+    await second
+    assert old.state is DISCONNECTED
+    assert len(link.links) == 2
+    assert link.links[1].state is ACTIVE
+    assert link.kernel.state.panel.connected is True
+    assert events == [(False, "closed"), (True, None)]
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_close_while_features_load_installs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    events = _record_connection_events(link)
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def _load_features(_modules: object = None) -> None:
+        entered.set()
+        gate.wait(timeout=5.0)
+
+    monkeypatch.setattr(link.kernel, "load_features_blocking", _load_features)
+    connecting = asyncio.create_task(link.connect())
+    await until(entered.is_set)
+    await link.kernel.close()
+    gate.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await connecting
+    assert link.links == []
+    assert link.kernel.state.panel.connected is False
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_close_during_the_replace_teardown_installs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    events = _record_connection_events(link)
+    connecting = asyncio.create_task(link.connect())
+    await until(slow.stopping.is_set)
+    reached = asyncio.Event()
+    closing = asyncio.create_task(_close_noting(link, reached))
+    await until(reached.is_set)
+    slow.release.set()
+    with pytest.raises(KernelError, match="closed or superseded"):
+        await connecting
+    await closing
+    assert old.state is DISCONNECTED
+    assert len(link.links) == 1
+    assert link.kernel.state.panel.connected is False
+    assert events == [(False, "closed")]
+
+
+@pytest.mark.asyncio
+async def test_a_close_cancelled_while_it_joins_returns_only_once_the_link_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    events = _record_connection_events(link)
+    first = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    reached = asyncio.Event()
+    state_when_cancelled: list[session_mod.SessionState] = []
+
+    async def _second_close() -> None:
+        try:
+            await _close_noting(link, reached)
+        except asyncio.CancelledError:
+            state_when_cancelled.append(old.state)
+            raise
+
+    second = asyncio.create_task(_second_close())
+    await until(reached.is_set)
+    second.cancel("operator stop")
+    slow.release.set()
+    with pytest.raises(asyncio.CancelledError, match="operator stop"):
+        await second
+    await first
+    assert state_when_cancelled == [DISCONNECTED]
+    assert events == [(False, "closed")]
