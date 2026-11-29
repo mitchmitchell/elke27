@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "test" / "fixtures" / "loopcheck"
@@ -434,3 +435,74 @@ def test_comment_tables_come_from_a_python_file(tmp_path: Path) -> None:
     (tmp_path / "ceiling.py").write_text("COMMENT_CEILING = dict(a=1)\n", encoding="utf-8")
     with pytest.raises(ValueError, match="malformed node"):
         loopcheck.Config.load(cfg)
+
+
+def _yaml_comments(tmp_path: Path, text: str) -> list[tuple[int, str]]:
+    yml = tmp_path / "w.yml"
+    yml.write_text(text, encoding="utf-8")
+    return loopcheck.disallowed_comments(yml, yml.read_text(encoding="utf-8"))
+
+
+def test_yaml_literal_block_scalar_content_is_not_a_comment(tmp_path: Path) -> None:
+    text = (
+        "jobs:\n"
+        "  build:\n"
+        "    steps:\n"
+        "      - name: tag\n"
+        "        run: |\n"
+        '          echo "a # release marker"\n'
+        "\n"
+        "          # shell comment, still the script\n"
+        "      - run: echo done  # real\n"
+        "# after the block\n"
+    )
+    assert yaml.safe_load(text)["jobs"]["build"]["steps"][0]["run"] == (
+        'echo "a # release marker"\n\n# shell comment, still the script\n'
+    )
+    assert _yaml_comments(tmp_path, text) == [(9, "# real"), (10, "# after the block")]
+
+
+@pytest.mark.parametrize("indicator", ["|", "|-", "|+", ">", ">-", ">+", "|2", ">2-", "|-2"])
+def test_yaml_block_scalar_indicators(tmp_path: Path, indicator: str) -> None:
+    text = f"a:\n  b: {indicator}  # header\n    x # y\n    # z\n  # sibling\nc: 1\n"
+    assert yaml.safe_load(text)["c"] == 1
+    assert _yaml_comments(tmp_path, text) == [(2, "# header"), (5, "# sibling")]
+
+
+def test_yaml_block_scalar_ends_at_the_owner_indentation(tmp_path: Path) -> None:
+    text = "- run: >-\n    echo '# x'\n    more # y\n  # same level as the key\n- !!str |\n  # z\n# top\n"
+    assert yaml.safe_load(text) == [{"run": "echo '# x' more # y"}, "# z\n"]
+    assert _yaml_comments(tmp_path, text) == [(4, "# same level as the key"), (7, "# top")]
+
+
+def test_yaml_block_scalar_at_the_root_and_empty_block(tmp_path: Path) -> None:
+    assert yaml.safe_load("--- |\n  # text\n") == "# text\n"
+    assert _yaml_comments(tmp_path, "--- |\n  # text\n") == []
+    assert yaml.safe_load("|\n  # text\n# real\n") == "# text\n"
+    assert _yaml_comments(tmp_path, "|\n  # text\n# real\n") == [(3, "# real")]
+    assert yaml.safe_load("a: |\nb: 1  # real\n") == {"a": "", "b": 1}
+    assert _yaml_comments(tmp_path, "a: |\nb: 1  # real\n") == [(2, "# real")]
+
+
+def test_yaml_pipe_inside_a_plain_scalar_does_not_open_a_block(tmp_path: Path) -> None:
+    text = "a: x |\n# real\nb: c>\n# also\n"
+    assert yaml.safe_load(text) == {"a": "x |", "b": "c>"}
+    assert _yaml_comments(tmp_path, text) == [(2, "# real"), (4, "# also")]
+
+
+def test_yaml_multiline_quoted_scalars_are_not_comments(tmp_path: Path) -> None:
+    text = (
+        'a: "one\n'
+        "  two # not\n"
+        '  three"  # real\n'
+        "b: 'it''s\n"
+        "  # still text'\n"
+        'c: "esc \\" # not"  # trailing\n'
+        'd: "line \\\n'
+        '  # cont"\n'
+    )
+    loaded = yaml.safe_load(text)
+    assert loaded["a"] == "one two # not three"
+    assert loaded["b"] == "it's # still text"
+    assert loaded["c"] == 'esc " # not'
+    assert _yaml_comments(tmp_path, text) == [(3, "# real"), (6, "# trailing")]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -35,17 +36,39 @@ def test_reason_keys_match_the_documented_set() -> None:
     assert loopcheck.TOML_REASON_KEYS == EXPECTED_REASON_KEYS
 
 
-def test_nested_array_does_not_close_the_outer_reason_table(tmp_path: Path) -> None:
+def test_nested_array_does_not_close_the_outer_reason_array(tmp_path: Path) -> None:
     toml = tmp_path / "c.toml"
     toml.write_text(
         "extend-exclude = [\n"
-        "    inner = [\n"
+        '    ["inner",\n'
         '        "vendored.py", # vendored upstream; do not edit\n'
-        "    ]\n"
+        "    ],\n"
+        '    "after.py", # vendored upstream; do not edit\n'
+        "]\n"
+        "select = [\n"
+        '    ["E", "F"], # not a suppression key\n'
+        '    "B", # not a suppression key\n'
         "]\n",
         encoding="utf-8",
     )
-    assert loopcheck.disallowed_comments(toml, toml.read_text(encoding="utf-8")) == []
+    source = toml.read_text(encoding="utf-8")
+    assert tomllib.loads(source)["extend-exclude"] == [["inner", "vendored.py"], "after.py"]
+    assert loopcheck.disallowed_comments(toml, source) == [
+        (8, "# not a suppression key"),
+        (9, "# not a suppression key"),
+    ]
+
+
+def test_bracket_inside_a_string_does_not_change_array_depth(tmp_path: Path) -> None:
+    toml = tmp_path / "c.toml"
+    toml.write_text(
+        'exclude = [\n    "a]", # vendored upstream; do not edit\n    "[b", # vendored upstream code\n]\n'
+        'select = ["E"]  # not a suppression key\n',
+        encoding="utf-8",
+    )
+    source = toml.read_text(encoding="utf-8")
+    assert tomllib.loads(source)["exclude"] == ["a]", "[b"]
+    assert loopcheck.disallowed_comments(toml, source) == [(5, "# not a suppression key")]
 
 
 EXPECTED_EXCLUDE = {

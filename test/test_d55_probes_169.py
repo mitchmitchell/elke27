@@ -93,14 +93,45 @@ def test_reason_key_is_case_and_quote_insensitive(tmp_path: Path, key: str) -> N
 
 def test_dashed_reason_needs_three_words_after_the_dashes(tmp_path: Path) -> None:
     toml = tmp_path / "c.toml"
-    toml.write_text('ignore = ["a"]  # -- two words\nomit = ["b"]  # -- three whole words\n')
+    toml.write_text(
+        'ignore = ["a"]  # -- two words\nomit = ["b"]  # -- three whole words\n', encoding="utf-8"
+    )
     assert loopcheck.disallowed_comments(toml, toml.read_text(encoding="utf-8")) == [
         (1, "# -- two words")
     ]
 
 
-def test_python_source_that_does_not_tokenize_has_no_comments() -> None:
-    assert loopcheck.disallowed_comments(Path("x.py"), "x = (\n# stray\n") == []
+@pytest.mark.parametrize(
+    ("source", "line"), [("x = (\n# stray\n", 2), ("if x:\n    a = 1\n  b = 2\n", 3)]
+)
+def test_python_source_that_does_not_tokenize_raises(source: str, line: int) -> None:
+    with pytest.raises(loopcheck.CommentScanError, match="does not tokenize") as raised:
+        loopcheck.disallowed_comments(Path("x.py"), source)
+    assert raised.value.line == line
+
+
+def test_file_that_does_not_tokenize_fails_the_comment_rule(tmp_path: Path) -> None:
+    cfg = _repo(tmp_path, {"src/a.py": "x = 1\n", "src/b.py": "y = 2\n"}, "")
+    (tmp_path / "src" / "b.py").write_text("y = (\n# stray\n", encoding="utf-8")
+    findings = loopcheck.check_comments(loopcheck.Config.load(cfg))
+    assert [(f.path, f.line, f.code) for f in findings] == [("src/b.py", 2, "ELK006")]
+    assert "cannot scan for comments: does not tokenize" in findings[0].message
+
+
+def test_baseline_that_does_not_tokenize_fails_the_comment_rule(tmp_path: Path) -> None:
+    cfg = _repo(tmp_path / "head", {"src/a.py": "x = 1\n"}, "")
+    (tmp_path / "base" / "src").mkdir(parents=True)
+    (tmp_path / "base" / "src" / "a.py").write_text("x = (\n", encoding="utf-8")
+    findings = loopcheck.check_comments(loopcheck.Config.load(cfg), tmp_path / "base")
+    assert [(f.path, f.code) for f in findings] == [("src/a.py", "ELK006")]
+
+
+def test_comment_counts_cli_fails_on_a_file_that_does_not_tokenize(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _repo(tmp_path, {"src/a.py": "x = (\n"}, "")
+    assert loopcheck.main(["--config", str(cfg), "--comment-counts", str(tmp_path / "src")]) == 1
+    assert capsys.readouterr().out.startswith("src/a.py:1:1 ELK006 cannot scan for comments")
 
 
 def test_toml_quote_and_escape_edges(tmp_path: Path) -> None:
