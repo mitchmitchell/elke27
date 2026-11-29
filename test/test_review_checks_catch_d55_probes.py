@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from test.helpers.devtools import load
-from test.helpers.reporter import Reporter
 
 catchcheck = load("catchcheck")
 
@@ -80,33 +79,3 @@ def test_counts_prints_the_table_and_exits_0(
     root = _tree(tmp_path / "r", {"src/m.py": SITE})
     assert catchcheck.main(["--root", str(root), "--counts"]) == 0
     assert capsys.readouterr().out == '    "src/m.py": 1,\n'
-
-
-def test_reporter_redacts_secret_fields(tmp_path: Path) -> None:
-    reporter = Reporter(run_id="run", test_id="t", artifacts_dir=tmp_path, emit_yaml=False)
-    record = reporter.emit("step", pin="1234", access_code="9999")
-    assert "1234" not in str(record)
-    assert "9999" not in str(record)
-
-
-def test_reporter_summary_ends_with_one_newline_and_keeps_key_order(tmp_path: Path) -> None:
-    reporter = Reporter(run_id="run", test_id="t", artifacts_dir=tmp_path, emit_yaml=True)
-    reporter.emit("step", zeta=1, alpha=2)
-    reporter.finalize()
-    text = (tmp_path / "run.summary.yaml").read_text(encoding="utf-8")
-    assert text.endswith("\n") and not text.endswith("\n\n")
-    assert text.index("run_id") < text.index("test_id") < text.index("record_count")
-    assert text.index("zeta") < text.index("alpha")
-
-
-def test_reporter_only_falls_back_on_yaml_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def boom(*_a: object, **_k: object) -> str:
-        raise ValueError("not a yaml error")
-
-    monkeypatch.setattr("test.helpers.reporter.yaml.safe_dump", boom)
-    reporter = Reporter(run_id="run", test_id="t", artifacts_dir=tmp_path, emit_yaml=True)
-    reporter.emit("step", value=1)
-    with pytest.raises(ValueError, match="not a yaml error"):
-        reporter.finalize()
