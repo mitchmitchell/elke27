@@ -848,19 +848,20 @@ def disallowed_comments(path: Path, source: str) -> list[tuple[int, str]]:
     """``(line, comment)`` for each ELK006 comment in one file.
 
     Raises ``CommentScanError`` for Python source that does not tokenize or YAML that
-    does not scan, so the rule fails closed instead of reporting no comments. Its line is the tokenizer's, capped
-    at the last line (tokenizers differ across Python versions on where EOF errors sit).
+    does not scan, so the rule fails closed instead of reporting no comments. Its line
+    is the tokenizer's, capped at the last line (tokenizers differ across Python
+    versions on where EOF errors sit).
     """
     if path.suffix == ".py":
+        last = max(len(source.splitlines()), 1)
         try:
             comments = _python_comments(source)
-        except (tokenize.TokenError, SyntaxError) as error:
-            if isinstance(error, SyntaxError):
-                line, message = error.lineno or 1, error.msg
-            else:
-                line, message = error.args[1][0], error.args[0]
-            last = max(len(source.splitlines()), 1)
-            raise CommentScanError(min(line, last), f"does not tokenize: {message}") from error
+        except SyntaxError as error:
+            line = min(error.lineno or 1, last)
+            raise CommentScanError(line, f"does not tokenize: {error.msg}") from error
+        except tokenize.TokenError as error:
+            line = min(error.args[1][0], last)
+            raise CommentScanError(line, f"does not tokenize: {error.args[0]}") from error
         return [(line, text) for line, text in comments if not comment_allowed(text, line)]
     if path.suffix == ".toml":
         return _toml_comments(source)
