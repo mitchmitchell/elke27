@@ -371,3 +371,20 @@ def test_cli_baseline_flag_replays_the_rule_against_another_tree(
     capsys.readouterr()
     assert loopcheck.main(["--config", str(cfg), "--comment-baseline", str(base), src]) == 1
     assert "ceiling 0" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("source", "line"), [('a: "open\n', 2), ("a:\n\tb: 1\n", 2), ("a: b\n  c: d\n", 2)]
+)
+def test_yaml_the_scanner_rejects_raises(tmp_path: Path, source: str, line: int) -> None:
+    with pytest.raises(loopcheck.CommentScanError, match="does not scan as YAML") as raised:
+        loopcheck.disallowed_comments(tmp_path / "w.yml", source)
+    assert raised.value.line == line
+
+
+def test_yaml_file_the_scanner_rejects_fails_the_comment_rule(tmp_path: Path) -> None:
+    cfg = _repo(tmp_path, {"src/a.py": "x = 1\n", "src/w.yml": "a: 1\n"}, "")
+    (tmp_path / "src" / "w.yml").write_text('a: "open  # c\n', encoding="utf-8")
+    findings = loopcheck.check_comments(loopcheck.Config.load(cfg))
+    assert [(f.path, f.code) for f in findings] == [("src/w.yml", "ELK006")]
+    assert "cannot scan for comments: does not scan as YAML" in findings[0].message

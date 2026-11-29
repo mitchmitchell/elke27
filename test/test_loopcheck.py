@@ -534,7 +534,14 @@ def test_yaml_multiline_quoted_scalars_are_not_comments(tmp_path: Path) -> None:
             [(1, "# real")],
         ),
         ("- 'a # x'\n- b, 'c  # real\n", ["a # x", "b, 'c"], [(2, "# real")]),
+        ("key: foo\n  'bar\nb: 1  # hidden\n", {"key": "foo 'bar", "b": 1}, [(3, "# hidden")]),
+        (
+            "key: foo\n  [bar, 'x\nb: 1  # hidden\n",
+            {"key": "foo [bar, 'x", "b": 1},
+            [(3, "# hidden")],
+        ),
         ("a: x[1, 'y  # c\n", {"a": "x[1, 'y"}, [(1, "# c")]),
+        ("a: 'x'#c\nb: [y]#d\n", {"a": "x", "b": ["y"]}, [(1, "#c"), (2, "#d")]),
         ("a: b- 'c  # c\n", {"a": "b- 'c"}, [(1, "# c")]),
         (
             "k: [a]\nb: c, 'd  # real\nm: |\n  # in\n",

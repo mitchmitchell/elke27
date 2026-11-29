@@ -23,8 +23,9 @@ or directly above it. The settings that take a reason are the keys in
 ``TOML_REASON_KEYS``; ``comment_exclude`` is one of them so an inline exclude list (a
 vendored copy's config, such as HACS) can say why each path is excluded. Docstrings,
 strings, YAML block scalars (``|``/``>``) and multi-line quoted YAML scalars are not
-comments. A file that cannot be scanned (Python that does not tokenize) is an
-ELK006 finding, so the rule fails closed. Every other comment counts
+comments (YAML token spans come from ``yaml.scan``). A file that cannot be scanned
+(Python that does not tokenize, YAML the scanner rejects) is an ELK006 finding, so the
+rule fails closed. Every other comment counts
 toward the ceiling (path -> count: ``COMMENT_CEILING`` in ``comment_ceiling_file``, or
 an inline ``comment_ceiling`` table); a file above its entry fails with one
 finding per comment, and a file below it fails until the entry is lowered. With
@@ -56,6 +57,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 LOOP_SUFFIX = "_loop.py"
 THREAD_SUFFIX = "_thread.py"
@@ -668,11 +671,6 @@ TOML_REASON_KEYS = frozenset(
     }
 )
 TOML_KEY_RE = re.compile(r"""^\s*(?P<key>"[^"]*"|'[^']*'|[\w.\-]+)\s*=""")
-_YAML_BLOCK_RE = re.compile(
-    r"^(?P<indent> *)(?P<dashes>(?:- +)*)(?P<rest>.*?)(?:^|(?<=\s))[|>]"
-    r"(?P<flags>(?:[1-9][+-]?|[+-][1-9]?)?)$"
-)
-_YAML_BLOCK_OWNER_RE = re.compile(r"^(?:---\s+|.*:)?(?:\s*[!&]\S*)*\s*$")
 
 
 class CommentScanError(ValueError):
@@ -755,96 +753,49 @@ def _split_toml(line: str, multi: str | None) -> tuple[str, str | None, str | No
     return line, None, multi, depth
 
 
-def _yaml_scalar_starts(before: str, flow: int) -> bool:
-    """True when a node can start right after ``before`` (the line up to a character).
+def _yaml_span(source: str, token: yaml.Token) -> tuple[int, int]:
+    """A token's ``(start, end)`` index; a block scalar's starts after its header line,
+    whose trailing comment the scanner folds into the token."""
+    start, end = token.start_mark.index, token.end_mark.index
+    if isinstance(token, yaml.ScalarToken) and token.style in ("|", ">"):
+        newline = source.find("\n", start, end)
+        start = end if newline < 0 else newline + 1
+    return start, end
 
-    That is the start of the line's content, after a ``-`` sequence indicator or a
-    ``key:`` indicator followed by whitespace, or, inside a flow collection
-    (``flow`` > 0), after ``[``, ``{`` or ``,``; a tag or anchor in between is skipped.
-    Anywhere else the character sits in a plain scalar (``a: foo, 'bar`` and ``a: x:'y``
-    are plain).
+
+def _yaml_comments(source: str) -> list[tuple[int, str]]:
+    """``(line, comment)`` for each comment in YAML ``source``.
+
+    Token spans come from ``yaml.scan``, so scalars of every style (plain, quoted,
+    block, multi-line) hide the ``#`` inside them (``_yaml_span``). Any ``#`` outside every token
+    starts a comment that runs to the end of its line (the scanner itself only lets a
+    comment start there).
+    Raises ``CommentScanError`` when the scanner rejects the file.
     """
-    stripped = before.rstrip()
-    if not stripped:
-        return True
-    head, _, token = stripped.rpartition(" ")
-    if token[0] in "!&" and before[-1].isspace():
-        return _yaml_scalar_starts(head + " " if head else "", flow)
-    last = stripped[-1]
-    if flow > 0 and last in "[{,":
-        return True
-    if last not in ":-" or not before[-1].isspace():
-        return False
-    return last == ":" or len(stripped) == 1 or stripped[-2].isspace()
+    try:
+        spans = [_yaml_span(source, token) for token in yaml.scan(source)]
+    except yaml.MarkedYAMLError as error:
+        mark = error.problem_mark or error.context_mark
+        line = mark.line + 1 if mark is not None else 1
+        raise CommentScanError(line, f"does not scan as YAML: {error.problem}") from error
+    found: list[tuple[int, str]] = []
+    gaps = zip(
+        [0, *(end for _, end in spans)], [*(start for start, _ in spans), len(source)], strict=True
+    )
+    for gap_start, gap_end in gaps:
+        index = source.find("#", gap_start, gap_end)
+        while index >= 0:
+            end = source.find("\n", index)
+            end = len(source) if end < 0 else end
+            found.append((source.count("\n", 0, index) + 1, source[index:end].rstrip("\r")))
+            index = source.find("#", end, gap_end)
+    return found
 
 
-def _split_yaml(
-    line: str, quote: str | None = None, flow: int = 0
-) -> tuple[str, str | None, str | None, int]:
-    """``(code, comment, open quote, flow depth)`` for one YAML line.
+def _toml_comments(source: str) -> list[tuple[int, str]]:
+    """Comments in a TOML file that are not allowed forms.
 
-    ``quote`` is the quote of a multi-line quoted scalar still open from an earlier
-    line, and ``flow`` the depth of the ``[``/``{`` flow collections still open. A quote
-    opens a quoted scalar, and ``[``/``{`` a flow collection, only where a node can start
-    (``_yaml_scalar_starts``), so an apostrophe in a plain scalar such as ``Mitch's job``
-    does not hide the comment after it. In a double-quoted scalar a backslash escapes the
-    next character. ``#`` starts a comment only at line start or after whitespace,
-    outside any quoted scalar.
-    """
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote is not None:
-            if char == "\\" and quote == '"':
-                index += 2
-                continue
-            if char == quote and quote == "'" and line.startswith("''", index):
-                index += 2
-                continue
-            if char == quote:
-                quote = None
-        elif char in "\"'" and _yaml_scalar_starts(line[:index], flow):
-            quote = char
-        elif char in "[{" and (flow > 0 or _yaml_scalar_starts(line[:index], flow)):
-            flow += 1
-        elif char in "]}" and flow > 0:
-            flow -= 1
-        elif char == "#" and (index == 0 or line[index - 1].isspace()):
-            return line[:index], line[index:], None, flow
-        index += 1
-    return line, None, quote, flow
-
-
-def _yaml_block_owner(code: str) -> tuple[int, int | None] | None:
-    """``(owner, explicit indentation)`` when ``code`` opens a block scalar.
-
-    Content lines are indented past the owner, or exactly ``owner + N`` and more with an
-    explicit ``|N``/``>N`` indentation indicator.
-
-    ``code`` opens a block scalar when it ends in a ``|`` or ``>`` indicator (with
-    optional chomping and indentation indicators) that follows ``key:``, ``-``, a tag
-    or anchor, or nothing. The owner is the key's column, or the last ``-`` when the
-    scalar is a sequence entry, or the line's own indentation at the document root
-    (content at column 0 there is not part of the scalar, as in PyYAML).
-    """
-    match = _YAML_BLOCK_RE.match(code.rstrip())
-    if match is None or not _YAML_BLOCK_OWNER_RE.match(match.group("rest")):
-        return None
-    indent, dashes = len(match.group("indent")), match.group("dashes")
-    digits = "".join(c for c in match.group("flags") if c.isdigit())
-    if ":" in match.group("rest"):
-        owner = indent + len(dashes)
-    elif dashes:
-        owner = indent + len(dashes.rstrip()) - 1
-    else:
-        owner = indent
-    return owner, owner + int(digits) if digits else None
-
-
-def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
-    """Comments in a TOML or YAML file that are not allowed forms.
-
-    In TOML a comment may also give the reason (three or more words) for an ignore or
+    A comment may also give the reason (three or more words) for an ignore or
     exclude setting: trailing on the setting or one of its entries (for example a path
     inside an ``exclude``/``extend-exclude`` array), or in an own-line block directly
     above it.
@@ -854,50 +805,27 @@ def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
     array_key: str | None = None
     depth = 0
     multi: str | None = None
-    flow = 0
-    block_owner: int | None = None
-    block_indent: int | None = None
     for number, raw in enumerate(source.splitlines(), start=1):
-        if toml:
-            was_multi = multi is not None
-            code, comment, multi, delta = _split_toml(raw, multi)
-            if was_multi and multi is not None:
-                rows.append((number, raw.strip() or '"', None, False))
-                continue
-        else:
-            delta = 0
-            if block_owner is not None:
-                indent = len(raw) - len(raw.lstrip(" "))
-                if not raw.strip() or indent >= (block_indent or block_owner + 1):
-                    block_indent = block_indent or (indent if raw.strip() else None)
-                    rows.append((number, raw.strip() or '"', None, False))
-                    continue
-                block_owner = block_indent = None
-            was_multi = multi is not None
-            code, comment, multi, flow = _split_yaml(raw, multi, flow)
-            if was_multi or multi is not None:
-                rows.append((number, code.strip() or '"', comment, False))
-                continue
-            block = _yaml_block_owner(code)
-            if block is not None:
-                block_owner, block_indent = block
+        was_multi = multi is not None
+        code, comment, multi, delta = _split_toml(raw, multi)
+        if was_multi and multi is not None:
+            rows.append((number, raw.strip() or '"', None, False))
+            continue
         stripped = code.strip()
-        context = False
-        if toml:
-            if stripped.startswith("[") and depth == 0:
-                header = stripped
-            key_match = TOML_KEY_RE.match(code) if depth == 0 else None
-            key = key_match.group("key") if key_match else None
-            context = (
-                _reason_key(header.strip("[]"))
-                or (key is not None and _reason_key(key))
-                or (array_key is not None and _reason_key(array_key))
-            )
-            if key and depth == 0 and delta > 0:
-                array_key = key
-            depth = max(depth + delta, 0)
-            if depth == 0:
-                array_key = None
+        if stripped.startswith("[") and depth == 0:
+            header = stripped
+        key_match = TOML_KEY_RE.match(code) if depth == 0 else None
+        key = key_match.group("key") if key_match else None
+        context = (
+            _reason_key(header.strip("[]"))
+            or (key is not None and _reason_key(key))
+            or (array_key is not None and _reason_key(array_key))
+        )
+        if key and depth == 0 and delta > 0:
+            array_key = key
+        depth = max(depth + delta, 0)
+        if depth == 0:
+            array_key = None
         rows.append((number, stripped, comment, context))
     found: list[tuple[int, str]] = []
     for index, (number, stripped, comment, context) in enumerate(rows):
@@ -919,8 +847,8 @@ def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
 def disallowed_comments(path: Path, source: str) -> list[tuple[int, str]]:
     """``(line, comment)`` for each ELK006 comment in one file.
 
-    Raises ``CommentScanError`` for Python source that does not tokenize, so the rule
-    fails closed instead of reporting no comments. Its line is the tokenizer's, capped
+    Raises ``CommentScanError`` for Python source that does not tokenize or YAML that
+    does not scan, so the rule fails closed instead of reporting no comments. Its line is the tokenizer's, capped
     at the last line (tokenizers differ across Python versions on where EOF errors sit).
     """
     if path.suffix == ".py":
@@ -934,7 +862,11 @@ def disallowed_comments(path: Path, source: str) -> list[tuple[int, str]]:
             last = max(len(source.splitlines()), 1)
             raise CommentScanError(min(line, last), f"does not tokenize: {message}") from error
         return [(line, text) for line, text in comments if not comment_allowed(text, line)]
-    return _config_comments(source, toml=path.suffix == ".toml")
+    if path.suffix == ".toml":
+        return _toml_comments(source)
+    return [
+        (line, text) for line, text in _yaml_comments(source) if not comment_allowed(text, line)
+    ]
 
 
 def comment_counts(config: Config, root: Path | None = None) -> dict[str, list[tuple[int, str]]]:
