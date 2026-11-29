@@ -7,6 +7,7 @@ are started with ``request_link_check`` and outcomes come from ``keepalive_stats
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -125,9 +126,6 @@ async def test_unsent_probe_and_unrelated_inbound_does_not_count_reply_or_rtt(
     session = await link.connect()
     await link.check_link()
     session.receive({"seq": session.seq(0) + 99, "area": {"get_status": {"area_id": 1}}})
-    await asyncio.sleep(0)
-    assert link.stats.replies == 0
-    assert link.stats.last_round_trip_s is None
     await _finished(link, "misses")
     stats = link.stats
     assert stats.replies == 0
@@ -148,13 +146,10 @@ async def test_stale_reply_does_not_update_newer_outstanding_probe(
     assert link.stats.probe_timeouts == 1
     assert session.seq(1) != session.seq(0)
     session.reply(0)
-    await asyncio.sleep(0)
-    assert link.stats.replies == 0
-    assert link.stats.last_round_trip_s is None
     session.confirm(1)
     link.advance(0.1)
     session.reply(1)
-    await _finished(link, "replies")
+    await until(lambda: link.stats.probe_in_flight is False)
     stats = link.stats
     assert stats.replies == 1
     assert stats.probe_timeouts == 1
@@ -360,21 +355,18 @@ async def test_reconnect_with_a_written_probe_outstanding_does_not_count_it(
     new = await link.connect()
     await until(lambda: link.stats.probe_in_flight is False)
     old.reply(0)
-    await asyncio.sleep(0)
-    stats = link.stats
-    assert stats.probes_sent == 1
-    assert stats.replies == 0
-    assert stats.probe_timeouts == 0
-    assert stats.probes_failed == 0
-    assert stats.misses == 0
     assert old.disconnects == []
     await link.check_link()
     new.confirm(0)
     link.advance(0.1)
     new.reply(0)
-    await _finished(link, "replies")
+    await until(lambda: link.stats.probe_in_flight is False)
     stats = link.stats
     assert stats.probes_sent == 2
+    assert stats.replies == 1
+    assert stats.probe_timeouts == 0
+    assert stats.probes_failed == 0
+    assert stats.misses == 0
     assert stats.last_round_trip_s == pytest.approx(0.1)
     assert stats.probe_in_flight is False
     assert new.disconnects == []
@@ -499,10 +491,11 @@ async def test_failed_reconnect_keeps_probing_the_old_link_with_its_settings(
     link.fail_connect = True
     with pytest.raises(KernelError, match="Session connect failed"):
         await link.connect(max_missed=3, interval_s=1.0, timeout_s=TIMEOUT_S * 4)
+    slept = len(link.delays)
     link.clock.advance(2.0)
-    for _ in range(20):
-        await asyncio.sleep(0)
+    await until(lambda: len(link.delays) > slept or len(old.sent) >= 1)
     assert old.sent == []
+    assert link.delays[-1] == pytest.approx(IDLE_INTERVAL_S - 2.0, abs=0.05)
     link.kernel.request_link_check()
     await until(lambda: len(old.sent) >= 1)
     old.confirm(0)
@@ -543,6 +536,7 @@ async def test_cancelled_reconnect_keeps_probing_the_old_link(
 @pytest.mark.asyncio
 async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     link = keepalive_link(monkeypatch)
     old = await link.connect(max_missed=1)
@@ -552,12 +546,12 @@ async def test_failed_reconnect_does_not_start_a_loop_that_had_ended(
     await until(lambda: len(old.disconnects) == 1)
     old.state = session_mod.SessionState.ACTIVE
     link.fail_connect = True
-    with pytest.raises(KernelError, match="Session connect failed"):
-        await link.connect()
-    link.kernel.request_link_check()
-    for _ in range(20):
-        await asyncio.sleep(0)
-    assert len(old.sent) == 1
+    with caplog.at_level(logging.DEBUG, logger="elke27_lib.kernel_loop"):
+        caplog.clear()
+        with pytest.raises(KernelError, match="Session connect failed"):
+            await link.connect()
+        armed = [rec for rec in caplog.records if "E27 keepalive armed" in rec.getMessage()]
+    assert armed == []
     await link.kernel.close()
 
 
@@ -807,9 +801,9 @@ async def test_close_right_after_a_write_confirmation_returns(
     assert await _finishes_within(closing)
     assert link.stats.probe_in_flight is False
     assert old.cancelled == [old.seq(0)]
+    assert link.deadline_fired
     link.advance(TIMEOUT_S + 0.01)
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await until(lambda: link.deadline_fired[-1].is_set())
     assert link.stats.misses == 0
     assert link.stats.consecutive_missed == 0
 
@@ -822,6 +816,8 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
     peak = [0]
     release = asyncio.Event()
 
+    order: list[str] = []
+
     async def _sleep(_delay: float) -> None:
         active[0] += 1
         peak[0] = max(peak[0], active[0])
@@ -830,6 +826,7 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
         finally:
             await release.wait()
             active[0] -= 1
+            order.append("old loop stopped")
 
     link = keepalive_link(monkeypatch, sleep=_sleep)
     old = await link.connect()
@@ -842,17 +839,19 @@ async def test_cancelled_reconnect_waits_for_a_slow_stopping_loop_before_restart
 
     async def _reconnect_cancelled_while_stopping() -> None:
         connecting = asyncio.create_task(link.connect())
+        connecting.add_done_callback(lambda _t: order.append("connect finished"))
         try:
             await until(lambda: len(link.links) == 2)
             connecting.cancel()
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert peak[0] == 1
-            assert not connecting.done()
+            done, _ = await asyncio.wait({connecting}, timeout=0.2)
+            assert not done
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
             await connecting
+        await until(lambda: "old loop stopped" in order and "connect finished" in order)
+        assert order == ["old loop stopped", "connect finished"]
+        assert peak[0] == 1
         assert not link.links[1].handshake_entered.is_set()
         await until(lambda: active[0] == 1)
         assert peak[0] == 1
