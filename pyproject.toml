@@ -58,6 +58,7 @@ dev = [
     "funlog>=0.2.1",
     "pyyaml>=6.0.1",
     "pytest-cov>=7.0.0",
+    "pytest-timeout>=2.4.0",
 ]
 
 [project.scripts]
@@ -116,6 +117,10 @@ select = [
     "BLE001", # https://docs.astral.sh/ruff/rules/blind-except/ (no broad except Exception)
     "PGH004", # https://docs.astral.sh/ruff/rules/blanket-noqa/ (no bare noqa)
     "ASYNC", # https://docs.astral.sh/ruff/rules/#flake8-async-async
+    "S110", # https://docs.astral.sh/ruff/rules/try-except-pass/ (no silent try/except/pass)
+    "S112", # https://docs.astral.sh/ruff/rules/try-except-continue/ (no silent try/except/continue)
+    "SIM105", # https://docs.astral.sh/ruff/rules/suppressible-exception/ (suppress() is counted by catchcheck, ELK203)
+    "TRY203", # https://docs.astral.sh/ruff/rules/useless-try-except/ (no try/except that only re-raises)
     # Other possibilities:
     # "D" # https://docs.astral.sh/ruff/rules/#pydocstyle-d
     # "Q" # https://docs.astral.sh/ruff/rules/#flake8-quotes-q
@@ -296,6 +301,7 @@ testpaths = [
 norecursedirs = ["fixtures"]
 filterwarnings = []
 asyncio_mode = "auto"
+timeout = 120
 markers = [
     "integration: integration tests requiring real services or hardware",
     "live_e27: live Elk E27 panel tests",
