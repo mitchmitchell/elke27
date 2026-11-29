@@ -506,3 +506,69 @@ def test_yaml_multiline_quoted_scalars_are_not_comments(tmp_path: Path) -> None:
     assert loaded["b"] == "it's # still text"
     assert loaded["c"] == 'esc " # not'
     assert _yaml_comments(tmp_path, text) == [(3, "# real"), (6, "# trailing")]
+
+
+@pytest.mark.parametrize(
+    ("text", "loaded", "comments"),
+    [
+        (
+            "a: foo, 'bar  # c1\nb: x:'y  # c2\nc: 1  # c3\n",
+            {"a": "foo, 'bar", "b": "x:'y", "c": 1},
+            [(1, "# c1"), (2, "# c2"), (3, "# c3")],
+        ),
+        ("a: x[1], 'y  # c\nb: 2  # d\n", {"a": "x[1], 'y", "b": 2}, [(1, "# c"), (2, "# d")]),
+        ('a: x{1}, "y  # c\n', {"a": 'x{1}, "y'}, [(1, "# c")]),
+        (
+            "k: [a, 'b # x', {c: 'd # y'}]  # real\n",
+            {"k": ["a", "b # x", {"c": "d # y"}]},
+            [(1, "# real")],
+        ),
+        (
+            "k: [\n  'a # x',\n  b, # real\n  \"c # z\"\n]\n",
+            {"k": ["a # x", "b", "c # z"]},
+            [(3, "# real")],
+        ),
+        (
+            "k: {a: [1, 'x, # y'], b: 'p'}  # real\n",
+            {"k": {"a": [1, "x, # y"], "b": "p"}},
+            [(1, "# real")],
+        ),
+        ("- 'a # x'\n- b, 'c  # real\n", ["a # x", "b, 'c"], [(2, "# real")]),
+        ("a: x[1, 'y  # c\n", {"a": "x[1, 'y"}, [(1, "# c")]),
+        ("a: b- 'c  # c\n", {"a": "b- 'c"}, [(1, "# c")]),
+        (
+            "k: [a]\nb: c, 'd  # real\nm: |\n  # in\n",
+            {"k": ["a"], "b": "c, 'd", "m": "# in\n"},
+            [(2, "# real")],
+        ),
+        (
+            "a: !!str 'x # y'\nb: &an \"p # q\"  # real\n",
+            {"a": "x # y", "b": "p # q"},
+            [(2, "# real")],
+        ),
+    ],
+)
+def test_yaml_quote_opens_only_where_a_node_starts(
+    tmp_path: Path, text: str, loaded: object, comments: list[tuple[int, str]]
+) -> None:
+    assert yaml.safe_load(text) == loaded
+    assert _yaml_comments(tmp_path, text) == comments
+
+
+@pytest.mark.parametrize(
+    ("text", "loaded", "comments"),
+    [
+        (
+            "a: |2\n    x\n  # inside\nb: 1  # real\n",
+            {"a": "  x\n# inside\n", "b": 1},
+            [(4, "# real")],
+        ),
+        ("- >1\n   x\n # in\n# real\n", ["  x\n# in\n"], [(4, "# real")]),
+        ("a:\n  b: |-2\n      x\n    # in\n  # real\n", {"a": {"b": "  x\n# in"}}, [(5, "# real")]),
+    ],
+)
+def test_yaml_explicit_indentation_indicator_sets_the_content_indent(
+    tmp_path: Path, text: str, loaded: object, comments: list[tuple[int, str]]
+) -> None:
+    assert yaml.safe_load(text) == loaded
+    assert _yaml_comments(tmp_path, text) == comments

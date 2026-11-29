@@ -668,9 +668,9 @@ TOML_REASON_KEYS = frozenset(
     }
 )
 TOML_KEY_RE = re.compile(r"""^\s*(?P<key>"[^"]*"|'[^']*'|[\w.\-]+)\s*=""")
-_YAML_SCALAR_START = set(":-[{,")
 _YAML_BLOCK_RE = re.compile(
-    r"^(?P<indent> *)(?P<dashes>(?:- +)*)(?P<rest>.*?)(?:^|(?<=\s))[|>](?:[1-9][+-]?|[+-][1-9]?)?$"
+    r"^(?P<indent> *)(?P<dashes>(?:- +)*)(?P<rest>.*?)(?:^|(?<=\s))[|>]"
+    r"(?P<flags>(?:[1-9][+-]?|[+-][1-9]?)?)$"
 )
 _YAML_BLOCK_OWNER_RE = re.compile(r"^(?:---\s+|.*:)?(?:\s*[!&]\S*)*\s*$")
 
@@ -755,15 +755,41 @@ def _split_toml(line: str, multi: str | None) -> tuple[str, str | None, str | No
     return line, None, multi, depth
 
 
-def _split_yaml(line: str, quote: str | None = None) -> tuple[str, str | None, str | None]:
-    """``(code, comment, open quote)`` for one YAML line.
+def _yaml_scalar_starts(before: str, flow: int) -> bool:
+    """True when a node can start right after ``before`` (the line up to a character).
+
+    That is the start of the line's content, after a ``-`` sequence indicator or a
+    ``key:`` indicator followed by whitespace, or, inside a flow collection
+    (``flow`` > 0), after ``[``, ``{`` or ``,``; a tag or anchor in between is skipped.
+    Anywhere else the character sits in a plain scalar (``a: foo, 'bar`` and ``a: x:'y``
+    are plain).
+    """
+    stripped = before.rstrip()
+    if not stripped:
+        return True
+    head, _, token = stripped.rpartition(" ")
+    if token[0] in "!&" and before[-1].isspace():
+        return _yaml_scalar_starts(head + " " if head else "", flow)
+    last = stripped[-1]
+    if flow > 0 and last in "[{,":
+        return True
+    if last not in ":-" or not before[-1].isspace():
+        return False
+    return last == ":" or len(stripped) == 1 or stripped[-2].isspace()
+
+
+def _split_yaml(
+    line: str, quote: str | None = None, flow: int = 0
+) -> tuple[str, str | None, str | None, int]:
+    """``(code, comment, open quote, flow depth)`` for one YAML line.
 
     ``quote`` is the quote of a multi-line quoted scalar still open from an earlier
-    line. A quote opens a quoted scalar only where a scalar can start (line start or
-    after ``:``, ``-``, ``[``, ``{`` or ``,``), so an apostrophe in a plain scalar such
-    as ``Mitch's job`` does not hide the comment after it. In a double-quoted scalar a
-    backslash escapes the next character. ``#`` starts a comment only at line start or
-    after whitespace, outside any quoted scalar.
+    line, and ``flow`` the depth of the ``[``/``{`` flow collections still open. A quote
+    opens a quoted scalar, and ``[``/``{`` a flow collection, only where a node can start
+    (``_yaml_scalar_starts``), so an apostrophe in a plain scalar such as ``Mitch's job``
+    does not hide the comment after it. In a double-quoted scalar a backslash escapes the
+    next character. ``#`` starts a comment only at line start or after whitespace,
+    outside any quoted scalar.
     """
     index = 0
     while index < len(line):
@@ -777,18 +803,23 @@ def _split_yaml(line: str, quote: str | None = None) -> tuple[str, str | None, s
                 continue
             if char == quote:
                 quote = None
-        elif char in "\"'":
-            before = line[:index].rstrip()
-            if not before or before[-1] in _YAML_SCALAR_START:
-                quote = char
+        elif char in "\"'" and _yaml_scalar_starts(line[:index], flow):
+            quote = char
+        elif char in "[{" and (flow > 0 or _yaml_scalar_starts(line[:index], flow)):
+            flow += 1
+        elif char in "]}" and flow > 0:
+            flow -= 1
         elif char == "#" and (index == 0 or line[index - 1].isspace()):
-            return line[:index], line[index:], None
+            return line[:index], line[index:], None, flow
         index += 1
-    return line, None, quote
+    return line, None, quote, flow
 
 
-def _yaml_block_owner(code: str) -> int | None:
-    """The indentation a block scalar's content must exceed, when ``code`` opens one.
+def _yaml_block_owner(code: str) -> tuple[int, int | None] | None:
+    """``(owner, explicit indentation)`` when ``code`` opens a block scalar.
+
+    Content lines are indented past the owner, or exactly ``owner + N`` and more with an
+    explicit ``|N``/``>N`` indentation indicator.
 
     ``code`` opens a block scalar when it ends in a ``|`` or ``>`` indicator (with
     optional chomping and indentation indicators) that follows ``key:``, ``-``, a tag
@@ -800,11 +831,14 @@ def _yaml_block_owner(code: str) -> int | None:
     if match is None or not _YAML_BLOCK_OWNER_RE.match(match.group("rest")):
         return None
     indent, dashes = len(match.group("indent")), match.group("dashes")
+    digits = "".join(c for c in match.group("flags") if c.isdigit())
     if ":" in match.group("rest"):
-        return indent + len(dashes)
-    if dashes:
-        return indent + len(dashes.rstrip()) - 1
-    return indent
+        owner = indent + len(dashes)
+    elif dashes:
+        owner = indent + len(dashes.rstrip()) - 1
+    else:
+        owner = indent
+    return owner, owner + int(digits) if digits else None
 
 
 def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
@@ -820,6 +854,7 @@ def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
     array_key: str | None = None
     depth = 0
     multi: str | None = None
+    flow = 0
     block_owner: int | None = None
     block_indent: int | None = None
     for number, raw in enumerate(source.splitlines(), start=1):
@@ -839,11 +874,13 @@ def _config_comments(source: str, toml: bool) -> list[tuple[int, str]]:
                     continue
                 block_owner = block_indent = None
             was_multi = multi is not None
-            code, comment, multi = _split_yaml(raw, multi)
+            code, comment, multi, flow = _split_yaml(raw, multi, flow)
             if was_multi or multi is not None:
                 rows.append((number, code.strip() or '"', comment, False))
                 continue
-            block_owner = _yaml_block_owner(code)
+            block = _yaml_block_owner(code)
+            if block is not None:
+                block_owner, block_indent = block
         stripped = code.strip()
         context = False
         if toml:
