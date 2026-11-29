@@ -1,15 +1,15 @@
 # test/helpers/reporter.py
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import json
 import logging
 import os
 import pathlib
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
+
+import yaml
 
 from test.helpers.redaction import redact_record
 
@@ -30,16 +30,12 @@ def _now_iso() -> str:
 
 
 def _yaml_text(summary: dict[str, Any]) -> str | None:
-    """The summary as YAML, or ``None`` without PyYAML or when a value is not representable."""
-    if importlib.util.find_spec("yaml") is None:
-        return None
-    yaml_mod = importlib.import_module("yaml")
+    """The summary as YAML, or ``None`` when a value is not representable."""
     try:
-        text = yaml_mod.safe_dump(summary, sort_keys=False, default_flow_style=False)
-    except yaml_mod.YAMLError as err:
+        return cast("str", yaml.safe_dump(summary, sort_keys=False, default_flow_style=False))
+    except yaml.YAMLError as err:
         logging.getLogger(__name__).warning("summary is not YAML (%s); writing JSON instead", err)
         return None
-    return text if isinstance(text, str) else None
 
 
 @dataclass
@@ -67,9 +63,6 @@ class Reporter:
         self._jsonl_path = self.artifacts_dir / f"{base}.jsonl"
         self._yaml_path = self.artifacts_dir / f"{base}.summary.yaml"
 
-    def _apply_redaction(self, record: dict[str, Any]) -> dict[str, Any]:
-        return redact_record(record)
-
     def emit(self, record_type: str, **fields: Any) -> dict[str, Any]:
         """
         Emit a typed record. Always adds:
@@ -94,7 +87,7 @@ class Reporter:
         }
         record.update(fields)
 
-        record = self._apply_redaction(record)
+        record = redact_record(record)
 
         self._records.append(record)
 
