@@ -664,6 +664,43 @@ async def test_inflight_reauth_never_restores_pin(
     await client.async_disconnect()
 
 
+@pytest.mark.asyncio
+async def test_old_link_drop_after_reconnect_keeps_the_new_sessions_reauth(
+    panel: _FakePanel, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, clock = await _connected(reauth=True)
+    assert await _authenticate(client) is True
+    old = panel.session
+    panel.auth = "hold"
+    await _drop_and_reconnect(client, panel, clock)
+    await _until(lambda: bool(panel.held))
+    old.on_disconnected(session_mod.SessionIOError("late drop on the old link"))
+    panel.release_held()
+    await _until(lambda: client.authenticated)
+    assert [m for m in _reauth_logs(caplog) if "cancelled by a link drop" in m] == []
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_live_session_reports_its_close_before_the_new_connect(
+    panel: _FakePanel,
+) -> None:
+    kernel = E27Kernel()
+    client = Elke27Client(kernel=kernel)
+    seen: list[tuple[bool, str | None]] = []
+
+    def _record(evt: Any) -> None:
+        seen.append((evt.connected, evt.reason))
+
+    kernel.subscribe(_record, kinds=[ConnectionStateChanged.KIND])
+    await client.async_connect(HOST, 2101, KEYS)
+    first = panel.session
+    await client.async_connect(HOST, 2101, KEYS)
+    assert first.state is session_mod.SessionState.DISCONNECTED
+    assert seen == [(True, None), (False, "closed"), (True, None)]
+    await client.async_disconnect()
+
+
 def _auth_success_then_link_drop_reply(panel: _FakePanel, real_reply: Any) -> Any:
     def _race_reply(session: _FakeSession, msg: dict[str, Any]) -> None:
         if not _outbound_is_authenticate(msg):
