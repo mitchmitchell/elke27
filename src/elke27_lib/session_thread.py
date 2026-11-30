@@ -335,6 +335,7 @@ class Session:
         try:
             s.settimeout(self.cfg.connect_timeout_s)
             s.connect((self.cfg.host, self.cfg.port))
+            s.settimeout(self.cfg.io_timeout_s)
         except OSError as e:
             if self._close_epoch_moved(epoch):
                 raise self._closed_during_connect(s) from e
@@ -345,8 +346,6 @@ class Session:
                 f"Failed to connect to {self.cfg.host}:{self.cfg.port}: {e}"
             ) from e
 
-        # After connect, switch to pump cadence timeout.
-        s.settimeout(self.cfg.io_timeout_s)
         with self._lifecycle():
             still_open = self._close_epoch == epoch
             if still_open:

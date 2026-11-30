@@ -53,6 +53,8 @@ class _FakeSocket:
         self.block_connect = block_connect
         self.block_hello = block_hello
         self.on_connect = on_connect
+        self.on_settimeout: Callable[[float | None], None] | None = None
+        self.after_settimeout: Callable[[float | None], None] | None = None
         self.connect_calls = 0
         self.connect_entered = threading.Event()
         self.hello_entered = threading.Event()
@@ -61,7 +63,13 @@ class _FakeSocket:
         self.timeout: float | None = None
 
     def settimeout(self, timeout: float | None) -> None:
+        if self.on_settimeout is not None:
+            self.on_settimeout(timeout)
+        if self.closed.is_set() or self.shut.is_set():
+            raise OSError(errno.EBADF, "Bad file descriptor")
         self.timeout = timeout
+        if self.after_settimeout is not None:
+            self.after_settimeout(timeout)
 
     def connect(self, _addr: tuple[str, int]) -> None:
         self.connect_calls += 1
@@ -278,12 +286,66 @@ def test_close_before_the_socket_is_published_never_connects_it(
 def test_close_after_tcp_connect_never_starts_hello(monkeypatch: pytest.MonkeyPatch) -> None:
     before = _recv_threads()
     run = _session()
-    sock = _FakeSocket(on_connect=run.session.close)
+    sock = _FakeSocket()
+    io_timeout_s = run.session.cfg.io_timeout_s
+
+    def _close_after_io_timeout(timeout: float | None) -> None:
+        if timeout == io_timeout_s and sock.connect_calls == 1 and not sock.closed.is_set():
+            run.session.close()
+
+    sock.after_settimeout = _close_after_io_timeout
+    fakes = _install(monkeypatch, sock)
+    _connect(run)
+    _assert_aborted(run, sock, before)
+    assert sock.connect_calls == 1
+    assert sock.timeout == io_timeout_s
+    assert fakes.hello_calls == []
+
+
+def test_close_between_tcp_connect_and_settimeout_aborts_the_connect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = _recv_threads()
+    run = _session()
+    sock = _FakeSocket()
+    io_timeout_s = run.session.cfg.io_timeout_s
+
+    def _close_before_io_timeout(timeout: float | None) -> None:
+        if timeout == io_timeout_s and sock.connect_calls == 1 and not sock.closed.is_set():
+            run.session.close()
+
+    sock.on_settimeout = _close_before_io_timeout
     fakes = _install(monkeypatch, sock)
     _connect(run)
     _assert_aborted(run, sock, before)
     assert sock.connect_calls == 1
     assert fakes.hello_calls == []
+
+
+def test_a_settimeout_oserror_without_a_close_tears_down_like_a_connect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run = _session()
+    sock = _FakeSocket()
+    io_timeout_s = run.session.cfg.io_timeout_s
+    err = OSError(errno.EINVAL, "Invalid argument")
+
+    def _fail_io_timeout(timeout: float | None) -> None:
+        if timeout == io_timeout_s:
+            raise err
+
+    sock.on_settimeout = _fail_io_timeout
+    fakes = _install(monkeypatch, sock)
+    _connect(run)
+    assert isinstance(run.error, session_mod.SessionIOError)
+    assert not isinstance(run.error, session_mod.SessionClosedError)
+    assert run.error.__cause__ is err
+    assert run.session.last_error is err
+    assert run.session.state is DISCONNECTED
+    assert run.session.sock is None
+    assert sock.closed.is_set()
+    assert fakes.hello_calls == []
+    assert run.connected == []
 
 
 def test_a_connect_after_an_aborted_connect_reaches_active(
