@@ -25,7 +25,7 @@ import socket
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Container, Mapping
+from collections.abc import Callable, Container, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, cast
@@ -38,6 +38,14 @@ from .outbound_loop import OutboundItem, OutboundPriority, OutboundQueue
 from .presentation_loop import decrypt_schema0_envelope, encrypt_schema0_envelope
 
 logger = logging.getLogger(__name__)
+
+_LIFECYCLE_LOCK_TIMEOUT_S = 5.0
+
+
+def _close_socket(sock: socket.socket) -> None:
+    """Close ``sock``, ignoring an ``OSError`` from a socket that is already gone."""
+    with contextlib.suppress(OSError):
+        sock.close()
 
 
 def is_authenticate_message(obj: Mapping[str, Any]) -> bool:
@@ -102,6 +110,10 @@ class SessionIOError(SessionError):
     """Raised when the underlying transport fails."""
 
 
+class SessionClosedError(SessionIOError):
+    """Raised by ``connect()`` when ``close()`` aborted it before the session was ACTIVE."""
+
+
 class SessionProtocolError(SessionError):
     """Raised when framing/crypto/JSON decoding fails."""
 
@@ -135,6 +147,9 @@ class Session:
     _send_lock: threading.Lock
     _disconnect_lock: threading.Lock
     _disconnect_handled: bool
+    _lifecycle_lock: threading.Lock
+    _close_epoch: int
+    _connecting_sock: socket.socket | None
 
     def __init__(
         self,
@@ -180,6 +195,9 @@ class Session:
         self._recv_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._disconnect_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        self._close_epoch = 0
+        self._connecting_sock = None
         self._loop_ref: asyncio.AbstractEventLoop | None = None
         self._loop_thread_id: int | None = None
         self._outbound: OutboundQueue | None = None
@@ -234,38 +252,98 @@ class Session:
     # Connection lifecycle
     # --------------------------
 
+    @contextlib.contextmanager
+    def _lifecycle(self) -> Iterator[None]:
+        """Hold the lifecycle lock that orders ``close()`` against ``connect()``."""
+        if not self._lifecycle_lock.acquire(timeout=_LIFECYCLE_LOCK_TIMEOUT_S):
+            raise SessionError("Session lifecycle lock contention timed out.")
+        try:
+            yield
+        finally:
+            self._lifecycle_lock.release()
+
+    def _close_epoch_moved(self, epoch: int) -> bool:
+        """True when ``close()`` ran since a ``connect()`` read ``epoch``."""
+        with self._lifecycle():
+            return self._close_epoch != epoch
+
+    def _release_connecting_sock(self, s: socket.socket) -> None:
+        """Stop offering ``s`` to ``close()`` once its ``connect()`` is over."""
+        with self._lifecycle():
+            if self._connecting_sock is s:
+                self._connecting_sock = None
+
+    def _closed_during_connect(self, s: socket.socket) -> SessionClosedError:
+        """Close ``s``, leave the session DISCONNECTED and return the abort error."""
+        _close_socket(s)
+        self.sock = None
+        self._deframe_state = None
+        self.state = SessionState.DISCONNECTED
+        return SessionClosedError(
+            f"Session to {self.cfg.host}:{self.cfg.port} was closed during connect()."
+        )
+
     def connect(self) -> SessionInfo:
         """
         Connect TCP and perform HELLO to obtain session keys.
+
+        A ``close()`` from another thread wins over this call while it is in
+        flight. ``close()`` shuts the connecting socket, which ends a pending TCP
+        connect or HELLO read, and ``connect()`` raises ``SessionClosedError``
+        (a ``SessionIOError``) with the session DISCONNECTED and ``sock`` None,
+        without calling ``on_connected`` or starting the receiver. Only a
+        ``close()`` that runs after this call began counts, so a later
+        ``connect()`` on the same session runs normally.
         """
         if self.state is not SessionState.DISCONNECTED:
             # Mechanical safety: connect() is intended to establish a new session.
             self.close()
 
+        with self._lifecycle():
+            epoch = self._close_epoch
         self.last_error = None
         self._disconnect_handled = False
         self.state = SessionState.CONNECTING
 
         logger.info("E27 Session connecting to %s:%s", self.cfg.host, self.cfg.port)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        with self._lifecycle():
+            still_open = self._close_epoch == epoch
+            if still_open:
+                self._connecting_sock = s
+        if not still_open:
+            raise self._closed_during_connect(s)
+        try:
+            return self._connect_and_hello(s, epoch)
+        finally:
+            self._release_connecting_sock(s)
+
+    def _connect_and_hello(self, s: socket.socket, epoch: int) -> SessionInfo:
+        """Run the TCP connect and HELLO of ``connect()`` on ``s``, aborting when ``close()`` ran."""
         try:
             s.settimeout(self.cfg.connect_timeout_s)
             s.connect((self.cfg.host, self.cfg.port))
         except OSError as e:
+            if self._close_epoch_moved(epoch):
+                raise self._closed_during_connect(s) from e
             self.last_error = e
             self.state = SessionState.DISCONNECTED
-            with contextlib.suppress(OSError):
-                s.close()
+            _close_socket(s)
             raise SessionIOError(
                 f"Failed to connect to {self.cfg.host}:{self.cfg.port}: {e}"
             ) from e
 
         # After connect, switch to pump cadence timeout.
         s.settimeout(self.cfg.io_timeout_s)
-        self.sock = s
-        self._deframe_state = DeframeState()
+        with self._lifecycle():
+            still_open = self._close_epoch == epoch
+            if still_open:
+                self.sock = s
+                self._deframe_state = DeframeState()
+                self.state = SessionState.HELLO
+        if not still_open:
+            raise self._closed_during_connect(s)
 
-        self.state = SessionState.HELLO
         try:
             keys = perform_hello(
                 sock=s,
@@ -274,43 +352,70 @@ class Session:
                 timeout_s=self.cfg.hello_timeout_s,
             )
         except E27Error as e:
+            if self._close_epoch_moved(epoch):
+                raise self._closed_during_connect(s) from e
             self.last_error = e
+            self._release_connecting_sock(s)
             # HELLO failure is a session setup failure; close and surface clearly.
             self._handle_disconnect(e)
             raise SessionProtocolError(
                 f"HELLO failed for {self.cfg.host}:{self.cfg.port}: {e}"
             ) from e
+        except OSError as e:
+            if self._close_epoch_moved(epoch):
+                raise self._closed_during_connect(s) from e
+            raise
         finally:
             with contextlib.suppress(OSError):
                 s.settimeout(self.cfg.io_timeout_s)
 
-        self.info = SessionInfo(
+        info = SessionInfo(
             session_id=keys.session_id,
             session_key_hex=keys.session_key_hex,
             session_hmac_hex=keys.hmac_key_hex,
         )
-        self.state = SessionState.ACTIVE
+        with self._lifecycle():
+            still_open = self._close_epoch == epoch
+            if still_open:
+                self.info = info
+                self.state = SessionState.ACTIVE
+        if not still_open:
+            raise self._closed_during_connect(s)
         self._tx_envelope_seq = 1
         self._reset_rx_envelope_seq()
         self._last_rx_at = time.monotonic()
         self._last_tx_at = self._last_rx_at
         self._last_exchange_at = self._last_rx_at
 
-        logger.info("E27 HELLO complete; session_id=%s", self.info.session_id)
+        logger.info("E27 HELLO complete; session_id=%s", info.session_id)
 
         if self.on_connected:
-            self.on_connected(self.info)
+            self.on_connected(info)
 
         if self.cfg.auto_receive and self.on_message is not None:
             if self._loop_ref is not None or self.cfg.auto_receive_thread_fallback:
                 self._start_receiver()
 
-        return self.info
+        return info
 
     def close(self) -> None:
         """
         Close the socket. Safe to call multiple times.
+
+        A ``connect()`` in flight on another thread is aborted: its socket is
+        shut down and closed at once, which ends a pending TCP connect or HELLO
+        read, and that ``connect()`` raises ``SessionClosedError`` instead of
+        making the session ACTIVE. The lifecycle lock is held only to take the
+        connecting socket, so ``close()`` is safe on the event loop thread.
         """
+        with self._lifecycle():
+            self._close_epoch += 1
+            connecting = self._connecting_sock
+            self._connecting_sock = None
+        if connecting is not None:
+            with contextlib.suppress(OSError):
+                connecting.shutdown(socket.SHUT_RDWR)
+            _close_socket(connecting)
         self._closing = True
         try:
             in_recv_thread = (
@@ -334,8 +439,7 @@ class Session:
                 self._outbound.stop(fail_exc=SessionIOError("Session closed."))
                 self._outbound = None
             if self.sock is not None:
-                with contextlib.suppress(OSError):
-                    self.sock.close()
+                _close_socket(self.sock)
             self.sock = None
             self._deframe_state = None
             self._pending_frames = deque()

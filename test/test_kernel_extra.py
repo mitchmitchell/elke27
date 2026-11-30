@@ -22,6 +22,7 @@ from elke27_lib.kernel_loop import (
     KernelMissingContextError,
     RequestRegistry,
 )
+from test.helpers.keepalive_link import until
 
 
 class _FakeSocket:
@@ -279,14 +280,15 @@ async def test_connect_cancellation_closes_session_when_thread_finishes(
         assert time.monotonic() - cancel_started < 1.0
         assert kernel._session is None
         assert len(sessions) == 1
-        assert sessions[0].close_count == 0
+        await until(lambda: sessions[0].close_count == 1)
+        assert sessions[0].sock is None
 
         allow_connect.set()
         for _ in range(50):
-            if sessions[0].close_count == 1:
+            if sessions[0].close_count == 2:
                 break
             await asyncio.sleep(0.02)
-        assert sessions[0].close_count == 1
+        assert sessions[0].close_count == 2
         assert sessions[0].sock is not None
         assert cast(_FakeSocket, sessions[0].sock).closed is True
     finally:
@@ -340,12 +342,12 @@ async def test_connect_cancellation_closes_session_when_loop_closed(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert sessions[0].close_count == 0
+        await until(lambda: sessions[0].close_count == 1)
 
         real_call_soon_threadsafe = loop.call_soon_threadsafe
 
         def _selective_call_soon_threadsafe(fn: Callable[[], None], *args: Any) -> Any:
-            if fn.__name__ == "_close":
+            if fn.__name__ == "_close_session_quietly":
                 raise RuntimeError("Event loop is closed")
             return real_call_soon_threadsafe(fn, *args)
 
@@ -353,10 +355,10 @@ async def test_connect_cancellation_closes_session_when_loop_closed(
 
         allow_connect.set()
         for _ in range(50):
-            if sessions[0].close_count == 1:
+            if sessions[0].close_count == 2:
                 break
             await asyncio.sleep(0.02)
-        assert sessions[0].close_count == 1
+        assert sessions[0].close_count == 2
         assert sessions[0].sock is not None
         assert cast(_FakeSocket, sessions[0].sock).closed is True
     finally:

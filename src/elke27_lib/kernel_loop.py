@@ -93,6 +93,21 @@ RequestBuilder = Callable[..., Mapping[str, Any] | bool]  # returns payload dict
 # WARNING, so the client does not also report a lost connection (#61).
 _HELLO_REFUSAL_ERRORS = (E27HelloNoSession, E27HelloRejected, E27HelloLinkRequired)
 _SUPERSEDED = "Session connect was closed or superseded before it was installed."
+
+
+def _close_session_quietly(s: session_mod.Session) -> None:
+    """Close ``s``, ignoring any error: the session is being discarded."""
+    with contextlib.suppress(Exception):
+        s.close()
+
+
+def _close_session_soon(s: session_mod.Session) -> None:
+    """Start closing ``s`` on its own thread, off the event loop, without waiting."""
+    threading.Thread(
+        target=_close_session_quietly, args=(s,), name="e27-connect-abort", daemon=True
+    ).start()
+
+
 _DISPATCH_LISTENER_CALLBACK_FAILURES = (
     AttributeError,
     RuntimeError,
@@ -674,6 +689,7 @@ class E27Kernel:
         self._refuse_inside_keepalive_task("connect")
         attempt = object()
         self._attempt = attempt
+        self._abort_connecting_session()
         await asyncio.to_thread(self.load_features_blocking, None)
         if self._attempt is not attempt:
             raise KernelError(_SUPERSEDED)
@@ -748,16 +764,13 @@ class E27Kernel:
             await asyncio.wrap_future(connect_cf, loop=loop)
         except asyncio.CancelledError:
             self._disown(s)
+            _close_session_soon(s)
 
             def _close_after_connect(
                 _cf: concurrent.futures.Future[session_mod.SessionInfo],
             ) -> None:
-                def _close() -> None:
-                    with contextlib.suppress(Exception):
-                        s.close()
-
                 try:
-                    loop.call_soon_threadsafe(_close)
+                    loop.call_soon_threadsafe(_close_session_quietly, s)
                 except RuntimeError:
                     s.close()
 
@@ -765,6 +778,8 @@ class E27Kernel:
             raise
         except Exception as e:
             self._disown(s)
+            if self._attempt is not attempt and isinstance(e, session_mod.SessionClosedError):
+                raise KernelError(_SUPERSEDED) from e
             raise KernelError(f"Session connect failed for {host}:{port}: {e}") from e
 
         if self._attempt is not attempt or s.state != session_mod.SessionState.ACTIVE:
@@ -856,9 +871,12 @@ class E27Kernel:
         ``connect()`` closes its session and raises instead of installing it.
         Stops the keepalive loop and waits for it, and any probe it was running,
         to finish before the session is closed. Raises ``KernelError`` when called
-        from inside the keepalive task.
+        from inside the keepalive task. The session of a ``connect()`` still in
+        flight is closed at once, off the loop, which aborts its TCP connect or
+        HELLO instead of letting it finish first.
         """
         self._attempt = None
+        self._abort_connecting_session()
         self._owner = None
         await self._release_session("close", announce_if_lost=True)
 
@@ -872,6 +890,20 @@ class E27Kernel:
                 callback(*args, **kwargs)
 
         return _gated
+
+    def _abort_connecting_session(self) -> None:
+        """Revoke ownership and start closing, off the loop, the session of a
+        ``connect()`` in flight.
+
+        That session is the owner while it is not the installed session. Closing
+        it aborts its ``Session.connect()`` right away, so a retired attempt never
+        finishes HELLO or starts its receiver. The installed session is left alone.
+        """
+        s = self._owner
+        if s is None or s is self._session:
+            return
+        self._owner = None
+        _close_session_soon(s)
 
     def _disown(self, s: session_mod.Session) -> None:
         """Drop ownership when ``s`` still holds it."""
