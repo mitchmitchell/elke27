@@ -299,8 +299,12 @@ class Session:
         flight. ``close()`` shuts the connecting socket, which ends a pending TCP
         connect or HELLO read, and ``connect()`` raises ``SessionClosedError``
         (a ``SessionIOError``) with the session DISCONNECTED and ``sock`` None,
-        without calling ``on_connected`` or starting the receiver. Only a
-        ``close()`` that runs after this call began counts, so a later
+        without calling ``on_connected`` or starting the receiver. A ``close()``
+        that lands after the session became ACTIVE but before this call returns,
+        including one made from ``on_connected``, also makes it raise
+        ``SessionClosedError``: the receiver is started only under the lifecycle
+        lock while no ``close()`` has run, so no receiver outlives that close.
+        Only a ``close()`` that runs after this call began counts, so a later
         ``connect()`` on the same session runs normally.
         """
         if self.state is not SessionState.DISCONNECTED:
@@ -372,7 +376,10 @@ class Session:
         except OSError as e:
             if self._close_epoch_moved(epoch):
                 raise self._closed_during_connect(s) from e
-            raise
+            self.last_error = e
+            self._release_connecting_sock(s)
+            self._handle_disconnect(e)
+            raise SessionIOError(f"HELLO failed for {self.cfg.host}:{self.cfg.port}: {e}") from e
         finally:
             with contextlib.suppress(OSError):
                 s.settimeout(self.cfg.io_timeout_s)
@@ -400,9 +407,17 @@ class Session:
         if self.on_connected:
             self.on_connected(info)
 
-        if self.cfg.auto_receive and self.on_message is not None:
-            if self._loop_ref is not None or self.cfg.auto_receive_thread_fallback:
+        start_receiver = (
+            self.cfg.auto_receive
+            and self.on_message is not None
+            and (self._loop_ref is not None or self.cfg.auto_receive_thread_fallback)
+        )
+        with self._lifecycle():
+            still_open = self._close_epoch == epoch
+            if still_open and start_receiver:
                 self._start_receiver()
+        if not still_open:
+            raise self._closed_during_connect(s)
 
         return info
 
@@ -415,6 +430,8 @@ class Session:
         read, and that ``connect()`` raises ``SessionClosedError`` instead of
         making the session ACTIVE. The lifecycle lock is held only to take the
         connecting socket, so ``close()`` is safe on the event loop thread.
+        Raises ``SessionError`` when the lifecycle lock cannot be acquired within
+        the lifecycle lock timeout.
         """
         with self._lifecycle():
             self._close_epoch += 1

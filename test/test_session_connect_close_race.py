@@ -235,6 +235,32 @@ def test_close_at_the_last_commit_point_never_makes_the_session_active(
     assert run.info is None
 
 
+def test_close_from_on_connected_raises_and_leaves_no_receiver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock = _FakeSocket()
+    _install(monkeypatch, sock)
+    before = _recv_threads()
+    run = _session()
+    states: list[session_mod.SessionState] = []
+
+    def _close_from_callback(info: session_mod.SessionInfo) -> None:
+        run.connected.append(info)
+        states.append(run.session.state)
+        run.session.close()
+
+    run.session.on_connected = _close_from_callback
+    _connect(run)
+    assert isinstance(run.error, session_mod.SessionClosedError)
+    assert run.info is None
+    assert states == [ACTIVE]
+    assert len(run.connected) == 1
+    assert run.session.state is DISCONNECTED
+    assert run.session.sock is None
+    assert sock.closed.is_set()
+    assert _recv_threads() <= before
+
+
 def test_close_before_the_socket_is_published_never_connects_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -284,7 +310,7 @@ def test_a_connect_after_an_aborted_connect_reaches_active(
     assert second.closed.is_set()
 
 
-def test_a_hello_oserror_without_a_close_still_propagates(
+def test_a_hello_oserror_without_a_close_tears_the_session_down(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sock = _FakeSocket()
@@ -297,7 +323,13 @@ def test_a_hello_oserror_without_a_close_still_propagates(
     fakes.on_hello = _raise
     run = _session()
     _connect(run)
-    assert run.error is err
+    assert isinstance(run.error, session_mod.SessionIOError)
+    assert not isinstance(run.error, session_mod.SessionClosedError)
+    assert run.error.__cause__ is err
+    assert run.session.state is DISCONNECTED
+    assert run.session.sock is None
+    assert sock.closed.is_set()
+    assert run.session.last_error is err
     assert run.connected == []
 
 
