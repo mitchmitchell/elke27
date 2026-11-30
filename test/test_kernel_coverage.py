@@ -625,11 +625,6 @@ def test_reply_timeout_and_abort(
     kernel._pending_responses.fail = lambda *_a, **_k: None  # type: ignore[assignment]
     kernel._on_reply_timeout(1)
 
-    kernel._active_seq = 2
-    kernel._request_state = kernel_mod._RequestState.IN_FLIGHT
-    kernel._active_released = False
-    kernel._handle_send_failure(cast(Any, SimpleNamespace()), 1, RuntimeError("boom"))
-
     kernel._request_state = kernel_mod._RequestState.IN_FLIGHT
     kernel._active_seq = 3
     kernel._active_released = False

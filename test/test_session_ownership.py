@@ -673,6 +673,44 @@ async def test_a_second_send_failure_on_a_disconnected_session_does_not_disconne
 
 
 @pytest.mark.asyncio
+async def test_a_non_io_failure_of_a_direct_frame_fails_only_that_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    kernel = link.kernel
+    active, _ = _queue_command(link)
+    seq = kernel.next_seq()
+    direct = kernel.pending_responses.create(
+        seq,
+        command_key="system_r_u_alive",
+        expected_route=("system", "r_u_alive"),
+        loop=asyncio.get_running_loop(),
+    )
+    sent = asyncio.Event()
+    kernel.register_sent_event(seq, sent)
+    kernel.send_request_with_seq(
+        seq,
+        "system",
+        "r_u_alive",
+        {},
+        pending=True,
+        opaque=None,
+        expected_route=("system", "r_u_alive"),
+        expects_reply=False,
+    )
+    err = current.fail(1, RuntimeError("boom"))
+    assert sent.is_set()
+    await until(direct.done)
+    assert direct.exception() is err
+    assert current.disconnects == []
+    assert current.state is ACTIVE
+    assert not active.done()
+    assert kernel.dispatcher.pending_count() == 1
+    await _close_consuming(link, active)
+
+
+@pytest.mark.asyncio
 async def test_old_link_late_failure_on_the_direct_path_changes_nothing_on_the_new_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

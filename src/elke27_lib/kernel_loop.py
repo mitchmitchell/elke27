@@ -1763,6 +1763,15 @@ class E27Kernel:
         self._loop = loop
         self._loop_thread_id = threading.get_ident()
 
+    def install_session_for_tests(self, session: session_mod.Session) -> None:
+        """Test-only: install ``session`` as the kernel's session and its owner.
+
+        This is the pair a successful ``connect()`` leaves, so the session's send
+        failures and callbacks act on the kernel as the current link's do.
+        """
+        self._owner = session
+        self._session = session
+
     def _enqueue_request(self, item: _QueuedRequest) -> None:
         if item.priority is OutboundPriority.HIGH:
             self._request_queue_high.append(item)
