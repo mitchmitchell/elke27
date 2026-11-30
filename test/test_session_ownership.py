@@ -605,6 +605,34 @@ def _queue_command(
     return future, sent
 
 
+def _send_direct_frame(
+    link: KeepaliveLink,
+) -> tuple[asyncio.Future[Mapping[str, Any]], asyncio.Event]:
+    """Write a frame on the direct (``expects_reply=False``) path with a reply waiter
+    and a sent event, so its send failure is observable."""
+    kernel = link.kernel
+    seq = kernel.next_seq()
+    future = kernel.pending_responses.create(
+        seq,
+        command_key="system_r_u_alive",
+        expected_route=("system", "r_u_alive"),
+        loop=asyncio.get_running_loop(),
+    )
+    sent = asyncio.Event()
+    kernel.register_sent_event(seq, sent)
+    kernel.send_request_with_seq(
+        seq,
+        "system",
+        "r_u_alive",
+        {},
+        pending=True,
+        opaque=None,
+        expected_route=("system", "r_u_alive"),
+        expects_reply=False,
+    )
+    return future, sent
+
+
 async def _close_consuming(link: KeepaliveLink, *futures: asyncio.Future[Any]) -> None:
     await link.kernel.close()
     for future in futures:
@@ -692,25 +720,7 @@ async def test_a_non_io_failure_of_a_direct_frame_fails_only_that_frame(
     current = await link.connect()
     kernel = link.kernel
     active, _ = _queue_command(link)
-    seq = kernel.next_seq()
-    direct = kernel.pending_responses.create(
-        seq,
-        command_key="system_r_u_alive",
-        expected_route=("system", "r_u_alive"),
-        loop=asyncio.get_running_loop(),
-    )
-    sent = asyncio.Event()
-    kernel.register_sent_event(seq, sent)
-    kernel.send_request_with_seq(
-        seq,
-        "system",
-        "r_u_alive",
-        {},
-        pending=True,
-        opaque=None,
-        expected_route=("system", "r_u_alive"),
-        expects_reply=False,
-    )
+    direct, sent = _send_direct_frame(link)
     err = current.fail(1, RuntimeError("boom"))
     assert sent.is_set()
     await until(direct.done)
@@ -752,6 +762,24 @@ async def test_a_send_failure_while_the_session_closes_still_releases_its_waiter
     assert sent.is_set()
     await until(future.done)
     assert future.exception() is err
+    assert old.disconnects == []
+    slow.release.set()
+    await closing
+    assert old.state is DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_a_direct_frame_failure_while_the_session_closes_has_no_session_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    direct, sent = _send_direct_frame(link)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    err = old.fail(len(old.sent) - 1)
+    assert sent.is_set()
+    await until(direct.done)
+    assert direct.exception() is err
     assert old.disconnects == []
     slow.release.set()
     await closing
