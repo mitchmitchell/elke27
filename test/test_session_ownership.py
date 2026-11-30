@@ -13,10 +13,14 @@ import threading
 
 import pytest
 
+from elke27_lib import linking_thread as linking
 from elke27_lib import session_thread as session_mod
 from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import KernelError
 from test.helpers.keepalive_link import (
+    IDENTITY,
+    IDLE_INTERVAL_S,
+    KEYS,
     TIMEOUT_S,
     KeepaliveLink,
     PanelLink,
@@ -327,16 +331,39 @@ async def _slow_stopping_link(
     return link, slow, old
 
 
-def _note_features_load(monkeypatch: pytest.MonkeyPatch, link: KeepaliveLink) -> threading.Event:
-    """Set the returned event when the next ``connect()`` loads features, after it has
-    taken its claim and before it tears down the installed session."""
-    entered = threading.Event()
+def _identity_noting(reached: asyncio.Event) -> linking.E27Identity:
+    """An identity that sets ``reached`` when ``connect()`` reads its ``sn``.
 
-    def _load_features(_modules: object = None) -> None:
-        entered.set()
+    The ``sn`` check is the last read ``connect()`` makes on the loop before it
+    calls ``_release_session``, and no ``await`` lies between them. Once
+    ``reached`` is set, the connecting task runs on without yielding until it
+    parks on the in-flight teardown, so a waiter woken by ``reached`` always
+    finds it joined. A worker-thread seam such as ``load_features_blocking``
+    sits behind an ``await`` and cannot give that order. If the check moves past
+    the teardown, ``reached`` cannot fire while the teardown is held and the
+    overlap tests fail on the ``until`` timeout; a move ahead of an ``await``
+    would lose the order, so keep this gate next to that check.
+    """
 
-    monkeypatch.setattr(link.kernel, "load_features_blocking", _load_features)
-    return entered
+    class _Noting(linking.E27Identity):
+        def __getattribute__(self, name: str) -> object:
+            if name == "sn":
+                reached.set()
+            return super().__getattribute__(name)
+
+    return _Noting(IDENTITY.mn, IDENTITY.sn, IDENTITY.fwver, IDENTITY.hwver, IDENTITY.osver)
+
+
+async def _connect_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
+    cfg = session_mod.SessionConfig(
+        host="198.51.100.1",
+        port=1,
+        keepalive_enabled=True,
+        keepalive_interval_s=IDLE_INTERVAL_S,
+        keepalive_timeout_s=TIMEOUT_S,
+        keepalive_max_missed=1,
+    )
+    await link.kernel.connect(KEYS, session_config=cfg, client_identity=_identity_noting(reached))
 
 
 async def _close_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
@@ -370,14 +397,15 @@ async def test_connect_overlapping_a_close_comes_up_with_nothing_after_it(
     events = _record_connection_events(link)
     closing = asyncio.create_task(link.kernel.close())
     await until(slow.stopping.is_set)
-    entered = _note_features_load(monkeypatch, link)
-    connecting = asyncio.create_task(link.connect())
-    await until(entered.is_set)
+    reached = asyncio.Event()
+    connecting = asyncio.create_task(_connect_noting(link, reached))
+    await until(reached.is_set)
     slow.release.set()
     await closing
     await connecting
     new = link.links[-1]
     assert old.state is DISCONNECTED
+    assert old.closes == 1
     assert new is not old
     assert new.state is ACTIVE
     assert link.kernel.state.panel.connected is True
@@ -393,14 +421,15 @@ async def test_connect_overlapping_a_connect_supersedes_it_and_closes_the_old_li
     events = _record_connection_events(link)
     first = asyncio.create_task(link.connect())
     await until(slow.stopping.is_set)
-    entered = _note_features_load(monkeypatch, link)
-    second = asyncio.create_task(link.connect())
-    await until(entered.is_set)
+    reached = asyncio.Event()
+    second = asyncio.create_task(_connect_noting(link, reached))
+    await until(reached.is_set)
     slow.release.set()
     with pytest.raises(KernelError, match="closed or superseded"):
         await first
     await second
     assert old.state is DISCONNECTED
+    assert old.closes == 1
     assert len(link.links) == 2
     assert link.links[1].state is ACTIVE
     assert link.kernel.state.panel.connected is True
