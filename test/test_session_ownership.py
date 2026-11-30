@@ -787,9 +787,10 @@ async def test_a_direct_frame_failure_while_the_session_closes_has_no_session_ef
 ) -> None:
     link, slow, old = await _slow_stopping_link(monkeypatch)
     direct, sent = _send_direct_frame(link)
+    frame = len(old.sent) - 1
     closing = asyncio.create_task(link.kernel.close())
     await until(slow.stopping.is_set)
-    err = old.fail(len(old.sent) - 1)
+    err = old.fail(frame)
     assert sent.is_set()
     await until(direct.done)
     assert direct.exception() is err
