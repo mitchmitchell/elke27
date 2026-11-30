@@ -28,9 +28,13 @@ def _record(link: KeepaliveLink) -> list[tuple[bool, str | None]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("older_fails", [False, True], ids=["superseded", "handshake-fails"])
+@pytest.mark.parametrize(
+    ("older_fails", "older_error"),
+    [(False, "closed or superseded"), (True, "Session connect failed")],
+    ids=["superseded", "handshake-fails"],
+)
 async def test_an_older_attempt_ending_late_leaves_the_newer_session_owned(
-    monkeypatch: pytest.MonkeyPatch, older_fails: bool
+    monkeypatch: pytest.MonkeyPatch, older_fails: bool, older_error: str
 ) -> None:
     link = keepalive_link(monkeypatch)
     events = _record(link)
@@ -44,7 +48,7 @@ async def test_an_older_attempt_ending_late_leaves_the_newer_session_owned(
     second_connect = asyncio.create_task(link.connect())
     await until(lambda: len(link.links) == 2 and link.links[1].handshake_entered.is_set())
     first_gate.set()
-    with pytest.raises(KernelError):
+    with pytest.raises(KernelError, match=older_error):
         await first
     second_gate.set()
     second = await second_connect

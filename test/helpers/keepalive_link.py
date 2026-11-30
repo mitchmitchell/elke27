@@ -51,6 +51,7 @@ class PanelLink:
         self.on_fails: list[Callable[[BaseException], None] | None] = []
         self.disconnects: list[Exception | None] = []
         self.cancelled: list[int] = []
+        self.closes = 0
         self.wire_log_suppress_seqs: object = None
         self.on_message: Callable[[Mapping[str, Any]], None] | None = None
         self.on_disconnected: Callable[[Exception | None], None] | None = None
@@ -106,6 +107,7 @@ class PanelLink:
         self.state = session_mod.SessionState.DISCONNECTED
 
     def close(self) -> None:
+        self.closes += 1
         self.state = session_mod.SessionState.DISCONNECTED
 
     def seq(self, index: int) -> int:
