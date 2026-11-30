@@ -48,6 +48,7 @@ class PanelLink:
             session_id=1, session_key_hex="00", session_hmac_hex="11"
         )
         self.sent: list[tuple[Mapping[str, Any], Callable[[float], None] | None]] = []
+        self.on_fails: list[Callable[[BaseException], None] | None] = []
         self.disconnects: list[Exception | None] = []
         self.cancelled: list[int] = []
         self.wire_log_suppress_seqs: object = None
@@ -93,6 +94,7 @@ class PanelLink:
                 on_fail(session_mod.SessionIOError("send failed"))
             return
         self.sent.append((obj, on_sent))
+        self.on_fails.append(on_fail)
         if self.confirm_soon and on_sent is not None:
             asyncio.get_running_loop().call_soon(on_sent, 0.0)
 
@@ -115,6 +117,14 @@ class PanelLink:
         assert on_sent is not None
         on_sent(0.0)
         return self.seq(index)
+
+    def fail(self, index: int, exc: BaseException | None = None) -> BaseException:
+        """Report frame ``index`` failed to write, as the outbound queue would, late or not."""
+        on_fail = self.on_fails[index]
+        assert on_fail is not None
+        err = exc if exc is not None else session_mod.SessionIOError("late send failure")
+        on_fail(err)
+        return err
 
     def receive(self, msg: Mapping[str, Any]) -> None:
         """Deliver one inbound message the way ``Session`` does: ``on_rx`` first."""

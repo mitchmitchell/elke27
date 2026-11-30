@@ -75,7 +75,8 @@ def _wire_kernel(kernel: E27Kernel, session: _FakeSession, *, max_retries: int =
     kernel_any = cast(Any, kernel)
     kernel_any._session = session
     kernel_any._request_max_retries = max_retries
-    kernel_any._loop = asyncio.get_running_loop()
+    kernel_any._owner = session
+    kernel.bind_loop_thread_for_tests(asyncio.get_running_loop())
 
 
 @pytest.mark.asyncio

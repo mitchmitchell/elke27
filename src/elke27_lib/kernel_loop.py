@@ -1851,15 +1851,16 @@ class E27Kernel:
                 )
             )
 
+        s = self.session
         try:
-            self.session.send_json(
+            s.send_json(
                 msg,
                 priority=item.priority,
                 on_sent=lambda _: self._on_request_sent(item.seq, item.timeout_s),
-                on_fail=lambda exc: self._handle_send_failure(item.seq, exc),
+                on_fail=self._send_failure_handler(s, item.seq),
             )
         except Exception as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
-            self._handle_send_failure(item.seq, exc)
+            self._handle_send_failure(s, item.seq, exc)
 
     def _on_request_sent(self, seq: int, timeout_s: float) -> None:
         """Record a write confirmation; only the active request may arm its reply deadline.
@@ -2239,10 +2240,31 @@ class E27Kernel:
         if route == ("system", "r_u_alive"):
             self._log.debug("E27 keepalive reply timeout: seq=%s", seq)
 
-    def _handle_send_failure(self, seq: int, exc: BaseException) -> None:
+    def _send_failure_handler(
+        self, s: session_mod.Session, seq: int
+    ) -> Callable[[BaseException], None]:
+        """Build the ``on_fail`` callback for frame ``seq`` written on session ``s``.
+
+        The per-seq bookkeeping always runs, so the waiter and sent event of
+        ``seq`` are released. Session effects (disconnect, completing the active
+        request, transport retry) run only while ``s`` owns the kernel, and act
+        on ``s``: a replaced session's late failure cannot take down the session
+        installed after it.
+        """
+
+        def _on_fail(exc: BaseException) -> None:
+            if s is self._owner:
+                self._handle_send_failure(s, seq, exc)
+                return
+            self._mark_send_failed(seq, exc)
+
+        return _on_fail
+
+    def _handle_send_failure(self, s: session_mod.Session, seq: int, exc: BaseException) -> None:
+        """Handle a failed write of ``seq`` on session ``s``, the session that wrote it."""
         if self._active_seq != seq:
             self._mark_send_failed(seq, exc)
-            self._disconnect_session_on_io_error(exc)
+            self._disconnect_session_on_io_error(s, exc)
             return
         if isinstance(exc, session_mod.SessionIOError):
             self.dispatcher.drop_pending(seq)
@@ -2250,7 +2272,7 @@ class E27Kernel:
             self._signal_sent_event(seq)
             if self._log.isEnabledFor(logging.WARNING):
                 self._log.warning("E27 send failed: seq=%s error=%s", seq, exc)
-            self._disconnect_session_on_io_error(exc)
+            self._disconnect_session_on_io_error(s, exc)
             self._complete_active(reason="send_failed")
             return
         active_item = self._active_request
@@ -2268,16 +2290,14 @@ class E27Kernel:
         self._signal_sent_event(seq)
         if self._log.isEnabledFor(logging.WARNING):
             self._log.warning("E27 send failed: seq=%s error=%s", seq, exc)
-        self._disconnect_session_on_io_error(exc)
         self._complete_active(reason="send_failed")
 
-    def _disconnect_session_on_io_error(self, exc: BaseException) -> None:
+    def _disconnect_session_on_io_error(self, s: session_mod.Session, exc: BaseException) -> None:
         if not isinstance(exc, session_mod.SessionIOError):
             return
-        session = self._session
-        if session is None or session.state is not session_mod.SessionState.ACTIVE:
+        if s.state is not session_mod.SessionState.ACTIVE:
             return
-        session.handle_disconnect(exc)
+        s.handle_disconnect(exc)
 
     def _complete_active(self, *, reason: str, kick: bool = True) -> None:
         _ = reason
@@ -2472,18 +2492,19 @@ class E27Kernel:
                         opaque=opaque,
                     )
                 )
+            s = self.session
             try:
-                self.session.send_json(
+                s.send_json(
                     msg,
                     priority=priority,
                     on_sent=lambda _: self._mark_request_sent(seq),
-                    on_fail=lambda exc: self._handle_send_failure(seq, exc),
+                    on_fail=self._send_failure_handler(s, seq),
                 )
             except Exception as exc:
                 if pending:
                     self.dispatcher.drop_pending(seq)
                     self._fire_and_forget_pending_seqs.discard(seq)
-                self._handle_send_failure(seq, exc)
+                self._handle_send_failure(s, seq, exc)
                 raise KernelError(
                     f"Failed to send request {domain}.{name} seq={seq}: {exc}"
                 ) from exc

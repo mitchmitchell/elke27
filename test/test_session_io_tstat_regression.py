@@ -485,7 +485,7 @@ async def test_single_disconnect_with_asyncio_recv_and_daemon_join() -> None:
 @pytest.mark.asyncio
 async def test_kernel_send_io_error_tears_down_session() -> None:
     kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
+    kernel.bind_loop_thread_for_tests(asyncio.get_running_loop())
     kernel.state.panel.session_id = 9
 
     disconnected: list[Exception | None] = []
@@ -513,7 +513,9 @@ async def test_kernel_send_io_error_tears_down_session() -> None:
                 )
             )
 
-    cast(Any, kernel)._session = _Session()
+    session = _Session()
+    cast(Any, kernel)._session = session
+    cast(Any, kernel)._owner = session
     kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
     kernel.request(("tstat", "get_status"), tstat_id=1)
     await asyncio.sleep(0.05)
@@ -526,7 +528,7 @@ async def test_kernel_send_io_error_tears_down_session() -> None:
 async def test_send_io_error_disconnects_before_second_queued_send() -> None:
     """SessionIOError teardown must run before _complete_active kicks the scheduler."""
     kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
+    kernel.bind_loop_thread_for_tests(asyncio.get_running_loop())
     kernel.state.panel.session_id = 9
     kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
 
@@ -556,6 +558,7 @@ async def test_send_io_error_disconnects_before_second_queued_send() -> None:
 
     sess = _Session()
     cast(Any, kernel)._session = sess
+    cast(Any, kernel)._owner = sess
     kernel.request(("tstat", "get_status"), tstat_id=1)
     kernel.request(("tstat", "get_status"), tstat_id=2)
     await asyncio.sleep(0.05)
@@ -585,7 +588,7 @@ def test_disconnect_log_includes_exception_message(
 async def test_tstat_get_status_send_io_error_while_polling() -> None:
     """A tstat get_status on a dead socket must disconnect via the kernel send path."""
     kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
+    kernel.bind_loop_thread_for_tests(asyncio.get_running_loop())
     kernel.state.panel.session_id = 3
     kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 2})
 
@@ -612,6 +615,7 @@ async def test_tstat_get_status_send_io_error_while_polling() -> None:
 
     fake = _Session()
     cast(Any, kernel)._session = fake
+    cast(Any, kernel)._owner = fake
     kernel.request(("tstat", "get_status"), tstat_id=2)
     await asyncio.sleep(0.05)
     assert len(fake.disconnected) == 1
