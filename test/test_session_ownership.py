@@ -13,14 +13,10 @@ import threading
 
 import pytest
 
-from elke27_lib import linking_thread as linking
 from elke27_lib import session_thread as session_mod
 from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import KernelError
 from test.helpers.keepalive_link import (
-    IDENTITY,
-    IDLE_INTERVAL_S,
-    KEYS,
     TIMEOUT_S,
     KeepaliveLink,
     PanelLink,
@@ -331,29 +327,16 @@ async def _slow_stopping_link(
     return link, slow, old
 
 
-def _identity_noting(reached: asyncio.Event) -> linking.E27Identity:
-    """An identity that sets ``reached`` when ``connect()`` checks it, the last step
-    before the replace teardown."""
+def _note_features_load(monkeypatch: pytest.MonkeyPatch, link: KeepaliveLink) -> threading.Event:
+    """Set the returned event when the next ``connect()`` loads features, after it has
+    taken its claim and before it tears down the installed session."""
+    entered = threading.Event()
 
-    class _Noting(linking.E27Identity):
-        def __getattribute__(self, name: str) -> object:
-            if name == "sn":
-                reached.set()
-            return super().__getattribute__(name)
+    def _load_features(_modules: object = None) -> None:
+        entered.set()
 
-    return _Noting(IDENTITY.mn, IDENTITY.sn, IDENTITY.fwver, IDENTITY.hwver, IDENTITY.osver)
-
-
-async def _connect_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
-    cfg = session_mod.SessionConfig(
-        host="198.51.100.1",
-        port=1,
-        keepalive_enabled=True,
-        keepalive_interval_s=IDLE_INTERVAL_S,
-        keepalive_timeout_s=TIMEOUT_S,
-        keepalive_max_missed=1,
-    )
-    await link.kernel.connect(KEYS, session_config=cfg, client_identity=_identity_noting(reached))
+    monkeypatch.setattr(link.kernel, "load_features_blocking", _load_features)
+    return entered
 
 
 async def _close_noting(link: KeepaliveLink, reached: asyncio.Event) -> None:
@@ -387,9 +370,9 @@ async def test_connect_overlapping_a_close_comes_up_with_nothing_after_it(
     events = _record_connection_events(link)
     closing = asyncio.create_task(link.kernel.close())
     await until(slow.stopping.is_set)
-    reached = asyncio.Event()
-    connecting = asyncio.create_task(_connect_noting(link, reached))
-    await until(reached.is_set)
+    entered = _note_features_load(monkeypatch, link)
+    connecting = asyncio.create_task(link.connect())
+    await until(entered.is_set)
     slow.release.set()
     await closing
     await connecting
@@ -410,9 +393,9 @@ async def test_connect_overlapping_a_connect_supersedes_it_and_closes_the_old_li
     events = _record_connection_events(link)
     first = asyncio.create_task(link.connect())
     await until(slow.stopping.is_set)
-    reached = asyncio.Event()
-    second = asyncio.create_task(_connect_noting(link, reached))
-    await until(reached.is_set)
+    entered = _note_features_load(monkeypatch, link)
+    second = asyncio.create_task(link.connect())
+    await until(entered.is_set)
     slow.release.set()
     with pytest.raises(KernelError, match="closed or superseded"):
         await first
