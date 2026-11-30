@@ -22,8 +22,10 @@ async def test_recorded_keepalive_delay_is_passed_to_the_sleep_hook(
         await asyncio.Event().wait()
 
     link = keepalive_link(monkeypatch, sleep=_sleep)
-    await link.connect()
-    await until(lambda: parked.is_set() and bool(link.delays))
-    assert slept == link.delays
-    assert slept[-1] > 0
-    await link.kernel.close()
+    try:
+        await link.connect()
+        await until(lambda: parked.is_set() and bool(link.delays))
+        assert slept == link.delays
+        assert slept[-1] > 0
+    finally:
+        await link.kernel.close()
