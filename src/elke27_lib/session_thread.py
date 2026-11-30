@@ -148,6 +148,7 @@ class Session:
     _disconnect_lock: threading.Lock
     _disconnect_handled: bool
     _lifecycle_lock: threading.Lock
+    _lifecycle_lock_timeout_s: float
     _close_epoch: int
     _connecting_sock: socket.socket | None
 
@@ -157,7 +158,13 @@ class Session:
         *,
         client_identity: linking.E27Identity,
         link_key_hex: str,
+        lifecycle_lock: threading.Lock | None = None,
+        lifecycle_lock_timeout_s: float = _LIFECYCLE_LOCK_TIMEOUT_S,
     ) -> None:
+        """``lifecycle_lock`` and ``lifecycle_lock_timeout_s`` set the lock that orders
+        ``close()`` against ``connect()`` and how long either waits for it before
+        raising ``SessionError``; by default each session has its own lock.
+        """
         self.cfg = cfg
         self.client_identity = client_identity
         self.link_key_hex = link_key_hex
@@ -195,7 +202,8 @@ class Session:
         self._recv_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._disconnect_lock = threading.Lock()
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = lifecycle_lock if lifecycle_lock is not None else threading.Lock()
+        self._lifecycle_lock_timeout_s = float(lifecycle_lock_timeout_s)
         self._close_epoch = 0
         self._connecting_sock = None
         self._loop_ref: asyncio.AbstractEventLoop | None = None
@@ -255,7 +263,7 @@ class Session:
     @contextlib.contextmanager
     def _lifecycle(self) -> Iterator[None]:
         """Hold the lifecycle lock that orders ``close()`` against ``connect()``."""
-        if not self._lifecycle_lock.acquire(timeout=_LIFECYCLE_LOCK_TIMEOUT_S):
+        if not self._lifecycle_lock.acquire(timeout=self._lifecycle_lock_timeout_s):
             raise SessionError("Session lifecycle lock contention timed out.")
         try:
             yield

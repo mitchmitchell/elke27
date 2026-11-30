@@ -148,7 +148,7 @@ def _session() -> _Run:
 def _connect(run: _Run) -> None:
     try:
         run.info = run.session.connect()
-    except session_mod.SessionError as exc:
+    except (session_mod.SessionError, OSError) as exc:
         run.error = exc
 
 
@@ -282,6 +282,42 @@ def test_a_connect_after_an_aborted_connect_reaches_active(
     finally:
         run.session.close()
     assert second.closed.is_set()
+
+
+def test_a_hello_oserror_without_a_close_still_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock = _FakeSocket()
+    fakes = _install(monkeypatch, sock)
+    err = OSError(errno.ECONNRESET, "Connection reset by peer")
+
+    def _raise() -> None:
+        raise err
+
+    fakes.on_hello = _raise
+    run = _session()
+    _connect(run)
+    assert run.error is err
+    assert run.connected == []
+
+
+def test_close_raises_when_the_lifecycle_lock_stays_held() -> None:
+    shared = threading.Lock()
+    s = session_mod.Session(
+        _config(),
+        client_identity=linking.E27Identity("mn", "sn", "fw", "hw", "os"),
+        link_key_hex="cc" * 16,
+        lifecycle_lock=shared,
+        lifecycle_lock_timeout_s=0.05,
+    )
+    assert shared.acquire(timeout=1.0)
+    try:
+        with pytest.raises(session_mod.SessionError, match="lifecycle lock contention timed out"):
+            s.close()
+    finally:
+        shared.release()
+    s.close()
+    assert s.state is DISCONNECTED
 
 
 def _kernel(monkeypatch: pytest.MonkeyPatch) -> tuple[E27Kernel, list[tuple[bool, str | None]]]:
