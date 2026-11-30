@@ -39,6 +39,7 @@ class PanelLink:
     ) -> None:
         self.clock = clock
         self.fail_sends = fail_sends
+        self.raise_sends: BaseException | None = None
         self.connect_gate = connect_gate
         self.fail_connect = fail_connect
         self.confirm_soon = False
@@ -90,6 +91,8 @@ class PanelLink:
         on_fail: Callable[[BaseException], None] | None = None,
     ) -> None:
         del priority
+        if self.raise_sends is not None:
+            raise self.raise_sends
         if self.fail_sends:
             if on_fail is not None:
                 on_fail(session_mod.SessionIOError("send failed"))
