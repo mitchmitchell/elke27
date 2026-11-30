@@ -1,4 +1,4 @@
-"""One live session per kernel (PR A of the #78 rework), through public paths.
+"""One live session per kernel (PR A and PR B of the #78 rework), through public paths.
 
 Each kernel runs on the ``keepalive_link`` harness: links are opened with
 ``E27Kernel.connect``, the panel side is played with ``PanelLink.receive``,
@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
@@ -17,6 +19,7 @@ from elke27_lib import linking_thread as linking
 from elke27_lib import session_thread as session_mod
 from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import KernelError
+from elke27_lib.pending_loop import consume_outcome
 from test.helpers.keepalive_link import (
     IDENTITY,
     IDLE_INTERVAL_S,
@@ -573,3 +576,211 @@ async def test_a_connect_superseded_while_features_load_leaves_the_newer_handsha
     assert link.kernel.state.panel.connected is False
     assert events == [(True, None), (False, None)]
     await link.kernel.close()
+
+
+def _queue_command(
+    link: KeepaliveLink,
+) -> tuple[asyncio.Future[Mapping[str, Any]], asyncio.Event]:
+    """Queue a command the way ``Elke27Client`` does: a reply waiter, a sent event,
+    and the queued path that writes it once the kernel is idle."""
+    kernel = link.kernel
+    seq = kernel.next_seq()
+    future = kernel.pending_responses.create(
+        seq,
+        command_key="zone_get_status",
+        expected_route=("zone", "get_status"),
+        loop=asyncio.get_running_loop(),
+    )
+    sent = asyncio.Event()
+    kernel.register_sent_event(seq, sent)
+    kernel.send_request_with_seq(
+        seq,
+        "zone",
+        "get_status",
+        {"zone_id": 1},
+        pending=True,
+        opaque=None,
+        expected_route=("zone", "get_status"),
+    )
+    return future, sent
+
+
+def _send_direct_frame(
+    link: KeepaliveLink,
+) -> tuple[asyncio.Future[Mapping[str, Any]], asyncio.Event]:
+    """Write a frame on the direct (``expects_reply=False``) path with a reply waiter
+    and a sent event, so its send failure is observable."""
+    kernel = link.kernel
+    seq = kernel.next_seq()
+    future = kernel.pending_responses.create(
+        seq,
+        command_key="system_r_u_alive",
+        expected_route=("system", "r_u_alive"),
+        loop=asyncio.get_running_loop(),
+    )
+    sent = asyncio.Event()
+    kernel.register_sent_event(seq, sent)
+    kernel.send_request_with_seq(
+        seq,
+        "system",
+        "r_u_alive",
+        {},
+        pending=True,
+        opaque=None,
+        expected_route=("system", "r_u_alive"),
+        expects_reply=False,
+    )
+    return future, sent
+
+
+async def _close_consuming(link: KeepaliveLink, *futures: asyncio.Future[Any]) -> None:
+    await link.kernel.close()
+    for future in futures:
+        consume_outcome(future)
+
+
+@pytest.mark.asyncio
+async def test_old_link_late_send_failure_after_a_reconnect_leaves_the_new_session_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    old_future, _ = _queue_command(link)
+    new = await link.connect()
+    events = _record_connection_events(link)
+    future, sent = _queue_command(link)
+    old.fail(0)
+    assert new.disconnects == []
+    assert new.state is ACTIVE
+    assert link.kernel.state.panel.connected is True
+    assert events == []
+    assert not future.done()
+    assert not sent.is_set()
+    assert link.kernel.dispatcher.pending_count() == 1
+    await _close_consuming(link, old_future, future)
+
+
+@pytest.mark.asyncio
+async def test_old_link_late_probe_failure_leaves_the_new_keepalive_and_commands_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    await link.check_link()
+    new = await link.connect()
+    future, _ = _queue_command(link)
+    queued, _ = _queue_command(link)
+    before = link.stats
+    old.fail(0)
+    assert link.stats == before
+    assert new.disconnects == []
+    assert len(new.sent) == 1
+    assert not future.done()
+    assert not queued.done()
+    assert link.kernel.dispatcher.pending_count() == 1
+    new.receive({"seq": new.seq(0), "zone": {"get_status": {"zone_id": 1}}})
+    await until(lambda: len(new.sent) == 2)
+    await _close_consuming(link, future, queued)
+
+
+@pytest.mark.asyncio
+async def test_a_send_failure_on_the_current_session_still_disconnects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    future, sent = _queue_command(link)
+    err = current.fail(0)
+    assert current.disconnects == [err]
+    await until(future.done)
+    assert future.exception() is err
+    assert sent.is_set()
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_a_second_send_failure_on_a_disconnected_session_does_not_disconnect_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    _queue_awaited_request(link)
+    _queue_awaited_request(link)
+    err = current.fail(0)
+    current.fail(1)
+    assert current.disconnects == [err]
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_a_non_io_failure_of_a_direct_frame_fails_only_that_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    kernel = link.kernel
+    active, _ = _queue_command(link)
+    direct, sent = _send_direct_frame(link)
+    err = current.fail(1, RuntimeError("boom"))
+    assert sent.is_set()
+    await until(direct.done)
+    assert direct.exception() is err
+    assert current.disconnects == []
+    assert current.state is ACTIVE
+    assert not active.done()
+    assert kernel.dispatcher.pending_count() == 1
+    await _close_consuming(link, active)
+
+
+@pytest.mark.asyncio
+async def test_old_link_late_failure_on_the_direct_path_changes_nothing_on_the_new_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    old = await link.connect()
+    _queue_awaited_request(link)
+    new = await link.connect()
+    events = _record_connection_events(link)
+    _queue_awaited_request(link)
+    old.fail(0)
+    assert new.disconnects == []
+    assert link.kernel.state.panel.connected is True
+    assert link.kernel.dispatcher.pending_count() == 1
+    assert events == []
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_a_send_failure_while_the_session_closes_still_releases_its_waiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    future, sent = _queue_command(link)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    err = old.fail(0)
+    assert sent.is_set()
+    await until(future.done)
+    assert future.exception() is err
+    assert old.disconnects == []
+    slow.release.set()
+    await closing
+    assert old.state is DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_a_direct_frame_failure_while_the_session_closes_has_no_session_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    direct, sent = _send_direct_frame(link)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    err = old.fail(len(old.sent) - 1)
+    assert sent.is_set()
+    await until(direct.done)
+    assert direct.exception() is err
+    assert old.disconnects == []
+    slow.release.set()
+    await closing
+    assert old.state is DISCONNECTED

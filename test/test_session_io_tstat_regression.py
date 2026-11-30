@@ -1,6 +1,7 @@
 """Regression tests for #8: SessionIOError during thermostat-style traffic.
 
-Uses faked transports only (no kernel.connect / client.async_connect).
+The kernel send-path cases connect through ``E27Kernel.connect`` on the
+``keepalive_link`` harness; the session cases fake the transport.
 """
 
 from __future__ import annotations
@@ -18,13 +19,13 @@ import pytest
 
 from elke27_lib import session_thread as session_mod
 from elke27_lib.framing_loop import DeframeState
-from elke27_lib.kernel_loop import E27Kernel
 from elke27_lib.session_thread import (
     Session,
     SessionConfig,
     SessionIOError,
     SessionState,
 )
+from test.helpers.keepalive_link import keepalive_link, until
 
 
 def _identity() -> session_mod.linking.E27Identity:
@@ -483,84 +484,36 @@ async def test_single_disconnect_with_asyncio_recv_and_daemon_join() -> None:
 
 
 @pytest.mark.asyncio
-async def test_kernel_send_io_error_tears_down_session() -> None:
-    kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
-    kernel.state.panel.session_id = 9
-
-    disconnected: list[Exception | None] = []
-
-    class _Session:
-        state = SessionState.ACTIVE
-
-        def handle_disconnect(self, err: Exception) -> None:
-            disconnected.append(err)
-            self.state = SessionState.DISCONNECTED
-
-        def send_json(
-            self,
-            _msg: dict[str, object],
-            *,
-            priority: object,
-            on_sent: Callable[[float], None] | None,
-            on_fail: Callable[[BaseException], None] | None,
-        ) -> None:
-            del priority, on_sent
-            assert on_fail is not None
-            on_fail(
-                SessionIOError(
-                    "Socket write failed to panel:2101: [Errno 104] Connection reset by peer"
-                )
-            )
-
-    cast(Any, kernel)._session = _Session()
-    kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
-    kernel.request(("tstat", "get_status"), tstat_id=1)
-    await asyncio.sleep(0.05)
-    assert len(disconnected) == 1
-    assert isinstance(disconnected[0], SessionIOError)
-    assert "Connection reset" in str(disconnected[0])
+async def test_kernel_send_io_error_tears_down_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    link = keepalive_link(monkeypatch)
+    panel = await link.connect()
+    link.kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
+    link.kernel.request(("tstat", "get_status"), tstat_id=1)
+    await until(lambda: len(panel.sent) == 1)
+    err = panel.fail(
+        0,
+        SessionIOError("Socket write failed to panel:2101: [Errno 104] Connection reset by peer"),
+    )
+    assert panel.disconnects == [err]
+    assert "Connection reset" in str(panel.disconnects[0])
+    await link.kernel.close()
 
 
 @pytest.mark.asyncio
-async def test_send_io_error_disconnects_before_second_queued_send() -> None:
+async def test_send_io_error_disconnects_before_second_queued_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """SessionIOError teardown must run before _complete_active kicks the scheduler."""
-    kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
-    kernel.state.panel.session_id = 9
-    kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
-
-    loop = asyncio.get_running_loop()
-
-    class _Session:
-        def __init__(self) -> None:
-            self.state = SessionState.ACTIVE
-            self.send_count = 0
-
-        def handle_disconnect(self, _err: Exception) -> None:
-            self.state = SessionState.DISCONNECTED
-
-        def send_json(
-            self,
-            _msg: dict[str, object],
-            *,
-            priority: object,
-            on_sent: Callable[[float], None] | None,
-            on_fail: Callable[[BaseException], None] | None,
-        ) -> None:
-            del priority, on_sent
-            self.send_count += 1
-            assert on_fail is not None
-            err = SessionIOError("Socket write failed to panel:2101: [Errno 32] Broken pipe")
-            loop.call_soon(on_fail, err)
-
-    sess = _Session()
-    cast(Any, kernel)._session = sess
-    kernel.request(("tstat", "get_status"), tstat_id=1)
-    kernel.request(("tstat", "get_status"), tstat_id=2)
-    await asyncio.sleep(0.05)
-    assert sess.send_count == 1
-    assert sess.state is SessionState.DISCONNECTED
+    link = keepalive_link(monkeypatch)
+    panel = await link.connect()
+    link.kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 1})
+    link.kernel.request(("tstat", "get_status"), tstat_id=1)
+    link.kernel.request(("tstat", "get_status"), tstat_id=2)
+    await until(lambda: len(panel.sent) == 1)
+    panel.fail(0, SessionIOError("Socket write failed to panel:2101: [Errno 32] Broken pipe"))
+    assert len(panel.sent) == 1
+    assert panel.state is SessionState.DISCONNECTED
+    await link.kernel.close()
 
 
 def test_disconnect_log_includes_exception_message(
@@ -582,39 +535,17 @@ def test_disconnect_log_includes_exception_message(
 
 
 @pytest.mark.asyncio
-async def test_tstat_get_status_send_io_error_while_polling() -> None:
+async def test_tstat_get_status_send_io_error_while_polling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A tstat get_status on a dead socket must disconnect via the kernel send path."""
-    kernel = E27Kernel()
-    kernel._loop = asyncio.get_running_loop()
-    kernel.state.panel.session_id = 3
-    kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 2})
-
-    class _Session:
-        def __init__(self) -> None:
-            self.state = SessionState.ACTIVE
-            self.disconnected: list[Exception] = []
-
-        def send_json(
-            self,
-            msg: dict[str, object],
-            *,
-            priority: object,
-            on_sent: Callable[[float], None] | None,
-            on_fail: Callable[[BaseException], None] | None,
-        ) -> None:
-            del priority, on_sent, msg
-            assert on_fail is not None
-            on_fail(SessionIOError("Socket write failed to panel:2101: [Errno 32] Broken pipe"))
-
-        def handle_disconnect(self, err: Exception) -> None:
-            self.disconnected.append(err)
-            self.state = SessionState.DISCONNECTED
-
-    fake = _Session()
-    cast(Any, kernel)._session = fake
-    kernel.request(("tstat", "get_status"), tstat_id=2)
-    await asyncio.sleep(0.05)
-    assert len(fake.disconnected) == 1
+    link = keepalive_link(monkeypatch, fail_sends=True)
+    panel = await link.connect()
+    link.kernel.requests.register(("tstat", "get_status"), lambda **_k: {"tstat_id": 2})
+    link.kernel.request(("tstat", "get_status"), tstat_id=2)
+    assert len(panel.disconnects) == 1
+    assert isinstance(panel.disconnects[0], SessionIOError)
+    await link.kernel.close()
 
 
 @pytest.mark.parametrize("exc", [SessionIOError("Socket read failed: [Errno 9]"), OSError("boom")])
