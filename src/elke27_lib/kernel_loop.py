@@ -1861,15 +1861,16 @@ class E27Kernel:
             )
 
         s = self.session
+        on_fail = self._send_failure_handler(s, item.seq)
         try:
             s.send_json(
                 msg,
                 priority=item.priority,
                 on_sent=lambda _: self._on_request_sent(item.seq, item.timeout_s),
-                on_fail=self._send_failure_handler(s, item.seq),
+                on_fail=on_fail,
             )
-        except Exception as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
-            self._handle_send_failure(s, item.seq, exc)
+        except Exception as exc:  # noqa: BLE001 -- on_fail settles this frame; the queue keeps draining
+            on_fail(exc)
 
     def _on_request_sent(self, seq: int, timeout_s: float) -> None:
         """Record a write confirmation; only the active request may arm its reply deadline.
@@ -2502,18 +2503,19 @@ class E27Kernel:
                     )
                 )
             s = self.session
+            on_fail = self._send_failure_handler(s, seq)
             try:
                 s.send_json(
                     msg,
                     priority=priority,
                     on_sent=lambda _: self._mark_request_sent(seq),
-                    on_fail=self._send_failure_handler(s, seq),
+                    on_fail=on_fail,
                 )
             except Exception as exc:
                 if pending:
                     self.dispatcher.drop_pending(seq)
                     self._fire_and_forget_pending_seqs.discard(seq)
-                self._handle_send_failure(s, seq, exc)
+                on_fail(exc)
                 raise KernelError(
                     f"Failed to send request {domain}.{name} seq={seq}: {exc}"
                 ) from exc

@@ -605,11 +605,10 @@ def _queue_command(
     return future, sent
 
 
-def _send_direct_frame(
+def _direct_waiter(
     link: KeepaliveLink,
-) -> tuple[asyncio.Future[Mapping[str, Any]], asyncio.Event]:
-    """Write a frame on the direct (``expects_reply=False``) path with a reply waiter
-    and a sent event, so its send failure is observable."""
+) -> tuple[int, asyncio.Future[Mapping[str, Any]], asyncio.Event]:
+    """Take a seq for a direct frame and register its reply waiter and sent event."""
     kernel = link.kernel
     seq = kernel.next_seq()
     future = kernel.pending_responses.create(
@@ -620,7 +619,12 @@ def _send_direct_frame(
     )
     sent = asyncio.Event()
     kernel.register_sent_event(seq, sent)
-    kernel.send_request_with_seq(
+    return seq, future, sent
+
+
+def _write_direct(link: KeepaliveLink, seq: int) -> None:
+    """Write frame ``seq`` on the direct (``expects_reply=False``) path."""
+    link.kernel.send_request_with_seq(
         seq,
         "system",
         "r_u_alive",
@@ -630,6 +634,15 @@ def _send_direct_frame(
         expected_route=("system", "r_u_alive"),
         expects_reply=False,
     )
+
+
+def _send_direct_frame(
+    link: KeepaliveLink,
+) -> tuple[asyncio.Future[Mapping[str, Any]], asyncio.Event]:
+    """Write a direct frame with a reply waiter and a sent event, so its send failure
+    is observable."""
+    seq, future, sent = _direct_waiter(link)
+    _write_direct(link, seq)
     return future, sent
 
 
@@ -774,9 +787,10 @@ async def test_a_direct_frame_failure_while_the_session_closes_has_no_session_ef
 ) -> None:
     link, slow, old = await _slow_stopping_link(monkeypatch)
     direct, sent = _send_direct_frame(link)
+    frame = len(old.sent) - 1
     closing = asyncio.create_task(link.kernel.close())
     await until(slow.stopping.is_set)
-    err = old.fail(len(old.sent) - 1)
+    err = old.fail(frame)
     assert sent.is_set()
     await until(direct.done)
     assert direct.exception() is err
@@ -784,3 +798,78 @@ async def test_a_direct_frame_failure_while_the_session_closes_has_no_session_ef
     slow.release.set()
     await closing
     assert old.state is DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_a_queued_write_that_raises_while_the_session_closes_has_no_session_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    err = session_mod.SessionIOError("write raised")
+    old.raise_sends = err
+    future, sent = _queue_command(link)
+    assert sent.is_set()
+    await until(future.done)
+    assert future.exception() is err
+    assert old.disconnects == []
+    slow.release.set()
+    await closing
+    assert old.state is DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_a_direct_write_that_raises_while_the_session_closes_has_no_session_effect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link, slow, old = await _slow_stopping_link(monkeypatch)
+    closing = asyncio.create_task(link.kernel.close())
+    await until(slow.stopping.is_set)
+    err = session_mod.SessionIOError("write raised")
+    old.raise_sends = err
+    seq, future, sent = _direct_waiter(link)
+    with pytest.raises(KernelError) as raised:
+        _write_direct(link, seq)
+    assert raised.value.__cause__ is err
+    assert sent.is_set()
+    await until(future.done)
+    assert future.exception() is err
+    assert old.disconnects == []
+    slow.release.set()
+    await closing
+    assert old.state is DISCONNECTED
+
+
+@pytest.mark.asyncio
+async def test_a_queued_write_that_raises_on_the_current_session_still_disconnects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    err = session_mod.SessionIOError("write raised")
+    current.raise_sends = err
+    future, sent = _queue_command(link)
+    assert current.disconnects == [err]
+    assert sent.is_set()
+    await until(future.done)
+    assert future.exception() is err
+    await link.kernel.close()
+
+
+@pytest.mark.asyncio
+async def test_a_direct_write_that_raises_on_the_current_session_still_disconnects_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    current = await link.connect()
+    err = session_mod.SessionIOError("write raised")
+    current.raise_sends = err
+    seq, future, sent = _direct_waiter(link)
+    with pytest.raises(KernelError):
+        _write_direct(link, seq)
+    assert current.disconnects == [err]
+    assert sent.is_set()
+    await until(future.done)
+    assert future.exception() is err
+    await link.kernel.close()
