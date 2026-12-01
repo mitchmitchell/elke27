@@ -430,7 +430,6 @@ class E27Kernel:
     _keepalive_max_missed: int
     _keepalive_missed: int
     _keepalive_stats: KeepaliveStats
-    _last_exchange_at: float
     _rx_thread_at: float
     _keepalive_inflight: bool
     _keepalive_probe_requested: bool
@@ -559,7 +558,6 @@ class E27Kernel:
         self._keepalive_stats = KeepaliveStats()
         self._keepalive_missed = 0
         now = self.now()
-        self._last_exchange_at = now
         self._rx_thread_at = now
         self._keepalive_inflight = False
         self._keepalive_probe_requested = False
@@ -844,7 +842,6 @@ class E27Kernel:
         self._last_session_config = cfg
         self._keepalive_missed = 0
         now = self.now()
-        self._last_exchange_at = now
         self._rx_thread_at = now
         if self._keepalive_enabled:
             self._start_keepalive()
@@ -1611,7 +1608,6 @@ class E27Kernel:
             self.state.panel.session_id = sid
 
         self.state.panel.last_message_at = self.now()
-        self._last_exchange_at = self.state.panel.last_message_at
 
         if seq_val not in self._raw_passthrough_seqs and self._log.isEnabledFor(logging.DEBUG):
             # Redacted, and only built when DEBUG is on (no hot-path cost).
@@ -2388,7 +2384,6 @@ class E27Kernel:
 
     def _mark_request_sent(self, seq: int) -> None:
         now = self.now()
-        self._last_exchange_at = now
         if seq in self._sent_events:
             self._confirmed_sent_seqs.add(seq)
         probe = self._keepalive_probe
