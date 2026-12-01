@@ -777,7 +777,7 @@ class E27Kernel:
                 try:
                     loop.call_soon_threadsafe(_close_session_quietly, s)
                 except RuntimeError:
-                    s.close()
+                    _close_session_quietly(s)
 
             connect_cf.add_done_callback(_close_after_connect)
             raise

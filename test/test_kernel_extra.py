@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import time
@@ -402,6 +403,131 @@ async def test_an_aborted_connect_reports_only_unexpected_close_errors(
         allow_connect.set()
     with pytest.raises(KernelError, match="superseded"):
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [session_mod.SessionError, RuntimeError])
+async def test_a_cancelled_connect_reports_only_unexpected_close_errors_on_the_loop(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    kernel = E27Kernel()
+    monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
+    allow_connect = threading.Event()
+    connect_started = threading.Event()
+    closers: list[str] = []
+    reported: list[type[BaseException] | None] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+
+    def _record(_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        reported.append(type(exc) if exc is not None else None)
+
+    class _LateFailingCloseSession(_FakeSession):
+        def connect(self) -> session_mod.SessionInfo:
+            connect_started.set()
+            allow_connect.wait()
+            return self.info
+
+        def close(self) -> None:
+            closers.append(threading.current_thread().name)
+            if len(closers) == 2:
+                raise error("close failed")
+
+    monkeypatch.setattr(session_mod, "Session", _LateFailingCloseSession)
+    loop.set_exception_handler(_record)
+    task = asyncio.create_task(
+        kernel.connect(
+            linking.E27LinkKeys("aa", "bb", "cc"),
+            panel={"host": "h", "port": 1},
+            client_identity=_identity(),
+        )
+    )
+    try:
+        await until(connect_started.is_set)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await until(lambda: len(closers) == 1)
+        allow_connect.set()
+        await until(lambda: len(closers) == 2)
+        assert closers[1] == threading.current_thread().name
+        assert reported == ([] if error is session_mod.SessionError else [error])
+    finally:
+        allow_connect.set()
+        loop.set_exception_handler(previous)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [session_mod.SessionError, RuntimeError])
+async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[Exception]
+) -> None:
+    """With the loop refusing the backstop, the fallback close runs inline and only a
+    lifecycle lock timeout is kept quiet."""
+    kernel = E27Kernel()
+    monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
+    allow_connect = threading.Event()
+    connect_started = threading.Event()
+    connect_done = threading.Event()
+    fallback_closes: list[str] = []
+    sessions: list[_FakeSession] = []
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.current_thread()
+    real_call_soon_threadsafe = loop.call_soon_threadsafe
+
+    class _FallbackFailingCloseSession(_FakeSession):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            sessions.append(self)
+
+        def connect(self) -> session_mod.SessionInfo:
+            connect_started.set()
+            allow_connect.wait()
+            return self.info
+
+        def close(self) -> None:
+            if threading.current_thread() is loop_thread:
+                fallback_closes.append(loop_thread.name)
+                raise error("close failed")
+
+    def _refuse_backstop(fn: Callable[..., None], *args: Any) -> Any:
+        if sessions and args == (sessions[0],):
+            raise RuntimeError("Event loop is closed")
+        if (
+            connect_started.is_set()
+            and len(args) == 2
+            and isinstance(args[1], concurrent.futures.Future)
+        ):
+            connect_done.set()
+        return real_call_soon_threadsafe(fn, *args)
+
+    monkeypatch.setattr(session_mod, "Session", _FallbackFailingCloseSession)
+    monkeypatch.setattr(loop, "call_soon_threadsafe", _refuse_backstop)
+    task = asyncio.create_task(
+        kernel.connect(
+            linking.E27LinkKeys("aa", "bb", "cc"),
+            panel={"host": "h", "port": 1},
+            client_identity=_identity(),
+        )
+    )
+    try:
+        await until(connect_started.is_set)
+        task.cancel()
+        allow_connect.set()
+        assert connect_done.wait(timeout=2.0)
+        with caplog.at_level(logging.ERROR, logger="concurrent.futures"):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert fallback_closes == [loop_thread.name]
+        reported = [
+            r.exc_info[0] if r.exc_info else None
+            for r in caplog.records
+            if r.name == "concurrent.futures"
+        ]
+        assert reported == ([] if error is session_mod.SessionError else [error])
+    finally:
+        allow_connect.set()
 
 
 @pytest.mark.asyncio
