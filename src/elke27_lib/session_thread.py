@@ -203,7 +203,7 @@ class Session:
         self._send_lock = threading.Lock()
         self._disconnect_lock = threading.Lock()
         self._lifecycle_lock = lifecycle_lock if lifecycle_lock is not None else threading.Lock()
-        self._lifecycle_lock_timeout_s = float(lifecycle_lock_timeout_s)
+        self._lifecycle_lock_timeout_s = lifecycle_lock_timeout_s
         self._close_epoch = 0
         self._connecting_sock = None
         self._loop_ref: asyncio.AbstractEventLoop | None = None

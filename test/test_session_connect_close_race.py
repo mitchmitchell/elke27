@@ -444,6 +444,19 @@ def test_close_waits_the_configured_lifecycle_lock_timeout() -> None:
     assert lock.timeouts == [0.05]
 
 
+def test_close_waits_the_default_lifecycle_lock_timeout() -> None:
+    lock = _HeldLock()
+    s = session_mod.Session(
+        _config(),
+        client_identity=linking.E27Identity("mn", "sn", "fw", "hw", "os"),
+        link_key_hex="cc" * 16,
+        lifecycle_lock=cast(threading.Lock, lock),
+    )
+    with pytest.raises(session_mod.SessionError, match="lifecycle lock contention timed out"):
+        s.close()
+    assert lock.timeouts == [5.0]
+
+
 def _kernel(monkeypatch: pytest.MonkeyPatch) -> tuple[E27Kernel, list[tuple[bool, str | None]]]:
     kernel = E27Kernel(skip_connect_bootstrap=True)
     monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
@@ -520,8 +533,8 @@ async def test_kernel_cancelled_connect_closes_its_session_at_once(
     await kernel.close()
 
 
-@pytest.mark.parametrize("disable", ["auto_receive", "on_message"])
-def test_connect_starts_no_receiver_when_auto_receive_is_off(
+@pytest.mark.parametrize("disable", ["nothing", "auto_receive", "on_message"])
+def test_connect_starts_a_receiver_only_when_auto_receive_is_on(
     monkeypatch: pytest.MonkeyPatch, disable: str
 ) -> None:
     sock = _FakeSocket()
@@ -530,12 +543,15 @@ def test_connect_starts_no_receiver_when_auto_receive_is_off(
     run = _session()
     if disable == "auto_receive":
         run.session.cfg = dataclasses.replace(run.session.cfg, auto_receive=False)
-    else:
+    elif disable == "on_message":
         run.session.on_message = None
     _connect(run)
     try:
         assert run.error is None
         assert run.session.state is ACTIVE
-        assert _recv_threads() <= before
+        if disable == "nothing":
+            assert _recv_threads() - before
+        else:
+            assert _recv_threads() <= before
     finally:
         run.session.close()

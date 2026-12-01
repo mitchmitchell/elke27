@@ -96,8 +96,13 @@ _SUPERSEDED = "Session connect was closed or superseded before it was installed.
 
 
 def _close_session_quietly(s: session_mod.Session) -> None:
-    """Close ``s``, ignoring any error: the session is being discarded."""
-    with contextlib.suppress(Exception):
+    """Close ``s``, which is being discarded, ignoring a lifecycle lock timeout.
+
+    ``s`` was never installed, so it has no outbound queue and ``close()`` can only
+    raise ``SessionError`` (the lifecycle lock timeout). Any other error is a bug
+    and propagates.
+    """
+    with contextlib.suppress(session_mod.SessionError):
         s.close()
 
 

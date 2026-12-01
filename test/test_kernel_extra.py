@@ -284,11 +284,7 @@ async def test_connect_cancellation_closes_session_when_thread_finishes(
         assert sessions[0].sock is None
 
         allow_connect.set()
-        for _ in range(50):
-            if sessions[0].close_count == 2:
-                break
-            await asyncio.sleep(0.02)
-        assert sessions[0].close_count == 2
+        await until(lambda: sessions[0].close_count == 2)
         assert sessions[0].sock is not None
         assert cast(_FakeSocket, sessions[0].sock).closed is True
     finally:
@@ -347,22 +343,65 @@ async def test_connect_cancellation_closes_session_when_loop_closed(
         real_call_soon_threadsafe = loop.call_soon_threadsafe
 
         def _selective_call_soon_threadsafe(fn: Callable[[], None], *args: Any) -> Any:
-            if fn.__name__ == "_close_session_quietly":
+            if args == (sessions[0],):
                 raise RuntimeError("Event loop is closed")
             return real_call_soon_threadsafe(fn, *args)
 
         monkeypatch.setattr(loop, "call_soon_threadsafe", _selective_call_soon_threadsafe)
 
         allow_connect.set()
-        for _ in range(50):
-            if sessions[0].close_count == 2:
-                break
-            await asyncio.sleep(0.02)
-        assert sessions[0].close_count == 2
+        await until(lambda: sessions[0].close_count == 2)
         assert sessions[0].sock is not None
         assert cast(_FakeSocket, sessions[0].sock).closed is True
     finally:
         allow_connect.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [session_mod.SessionError, RuntimeError])
+async def test_an_aborted_connect_reports_only_unexpected_close_errors(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    kernel = E27Kernel()
+    monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
+    allow_connect = threading.Event()
+    connect_started = threading.Event()
+    closers: list[threading.Thread] = []
+    hooked: list[type[BaseException]] = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: hooked.append(args.exc_type))
+
+    class _FailingCloseSession(_FakeSession):
+        def connect(self) -> session_mod.SessionInfo:
+            connect_started.set()
+            allow_connect.wait()
+            return self.info
+
+        def close(self) -> None:
+            if closers:
+                return
+            closers.append(threading.current_thread())
+            raise error("close failed")
+
+    monkeypatch.setattr(session_mod, "Session", _FailingCloseSession)
+    task = asyncio.create_task(
+        kernel.connect(
+            linking.E27LinkKeys("aa", "bb", "cc"),
+            panel={"host": "h", "port": 1},
+            client_identity=_identity(),
+        )
+    )
+    try:
+        await until(connect_started.is_set)
+        await kernel.close()
+        await until(lambda: bool(closers))
+        await asyncio.to_thread(closers[0].join, 2.0)
+        assert closers[0].name == "e27-connect-abort"
+        assert not closers[0].is_alive()
+        assert hooked == ([] if error is session_mod.SessionError else [error])
+    finally:
+        allow_connect.set()
+    with pytest.raises(KernelError, match="superseded"):
+        await task
 
 
 @pytest.mark.asyncio
