@@ -647,7 +647,6 @@ async def test_send_keepalive_request_success(monkeypatch: pytest.MonkeyPatch) -
     cast(Any, kernel)._session = _FakeSession(
         session_mod.SessionConfig(host="h"), _identity(), "aa"
     )
-    kernel._last_exchange_at = 0.0
     kernel.requests.register(("system", "r_u_alive"), lambda: {})
 
     future: asyncio.Future[object] = cast(asyncio.AbstractEventLoop, kernel._loop).create_future()

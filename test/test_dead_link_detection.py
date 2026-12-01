@@ -41,7 +41,6 @@ async def test_single_missed_keepalive_disconnects() -> None:
     fake = _FakeSession()
     cast(Any, kernel)._session = fake
     clock[0] += 31.0
-    kernel._last_exchange_at = kernel.now()
 
     calls: list[bool] = []
 
