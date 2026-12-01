@@ -89,10 +89,22 @@ def _suppress_names(tree: ast.Module) -> set[str]:
     return names
 
 
-def _suppress_call(call: ast.Call, names: set[str]) -> bool:
+def _suppress_modules(tree: ast.Module) -> set[str]:
+    modules = {"contextlib"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {a.asname or a.name for a in node.names if a.name == "contextlib"}
+    return modules
+
+
+def _suppress_call(call: ast.Call, names: set[str], modules: set[str]) -> bool:
     func = call.func
     if isinstance(func, ast.Attribute):
-        return func.attr == "suppress"
+        return (
+            func.attr == "suppress"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in modules
+        )
     return isinstance(func, ast.Name) and func.id in names
 
 
@@ -109,12 +121,13 @@ def sites(source: str, today: dt.date) -> list[tuple[int, str]]:
     tree = ast.parse(source)
     markers = allow.line_markers(source.splitlines(), today)
     suppress_names = _suppress_names(tree)
+    suppress_modules = _suppress_modules(tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler) and _swallows(node.body):
             caught = ast.unparse(node.type) if node.type is not None else "everything"
             found.append((node.lineno, f"except {caught} swallows the error"))
-        elif isinstance(node, ast.Call) and _suppress_call(node, suppress_names):
+        elif isinstance(node, ast.Call) and _suppress_call(node, suppress_names, suppress_modules):
             effect = "hides every error" if _broad(node) else "swallows the error"
             found.append((node.lineno, f"{ast.unparse(node)} {effect}"))
     kept: list[tuple[int, str]] = []

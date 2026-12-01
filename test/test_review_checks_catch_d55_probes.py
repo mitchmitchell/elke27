@@ -15,18 +15,46 @@ TODAY = dt.date(2026, 11, 24)
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("source", "count"),
     [
-        "import contextlib as cl\nwith cl.suppress(OSError):\n    f()\n",
-        "with self.stack.suppress(OSError):\n    f()\n",
-        "import contextlib\nwith contextlib.suppress():\n    f()\n",
-        "try:\n    f()\nexcept OSError:\n    ...\n",
-        "try:\n    f()\nexcept:\n    pass\n",
+        ("import contextlib as cl\nwith cl.suppress(OSError):\n    f()\n", 1),
+        ("with self.stack.suppress(OSError):\n    f()\n", 0),
+        ("import contextlib\nwith contextlib.suppress():\n    f()\n", 1),
+        ("try:\n    f()\nexcept OSError:\n    ...\n", 1),
+        ("try:\n    f()\nexcept:\n    pass\n", 1),
     ],
     ids=["module-alias", "attribute-chain", "no-args", "ellipsis-body", "bare-except"],
 )
-def test_each_form_counts_once(source: str) -> None:
-    assert len(catchcheck.sites(source, TODAY)) == 1
+def test_each_form_counts_once(source: str, count: int) -> None:
+    assert len(catchcheck.sites(source, TODAY)) == count
+
+
+@pytest.mark.parametrize(
+    ("source", "count"),
+    [
+        ("obj.suppress(OSError)\n", 0),
+        ("with self.stack.suppress(OSError):\n    f()\n", 0),
+        ("self.contextlib.suppress(OSError)\n", 0),
+        ("import contextlib\ncontextlib.closing(x)\n", 0),
+        ("import contextlib as cl\ncl.nullcontext()\n", 0),
+        ("contextlib.suppress(OSError)\n", 1),
+        ("import contextlib as cl\nwith cl.suppress(OSError):\n    f()\n", 1),
+        ("def f():\n    import contextlib as c2\n    with c2.suppress(OSError):\n        g()\n", 1),
+    ],
+    ids=[
+        "other-object",
+        "attribute-chain",
+        "nested-name",
+        "closing",
+        "alias-other-call",
+        "no-import",
+        "alias",
+        "local-alias",
+    ],
+)
+def test_only_contextlib_suppress_counts(source: str, count: int) -> None:
+    """#190: an attribute call counts only as ``suppress`` on the contextlib module or an alias."""
+    assert len(catchcheck.sites(source, TODAY)) == count
 
 
 def test_file_dropped_from_scan_still_fails_until_ceiling_is_lowered() -> None:
