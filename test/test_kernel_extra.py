@@ -463,18 +463,21 @@ async def test_a_cancelled_connect_reports_only_unexpected_close_errors_on_the_l
 async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[Exception]
 ) -> None:
-    """With the loop refusing the backstop, the fallback close runs inline and only a
-    lifecycle lock timeout is kept quiet."""
+    """With the loop refusing the backstop, the fallback close runs without it and only
+    a lifecycle lock timeout is kept quiet."""
     kernel = E27Kernel()
     monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
     allow_connect = threading.Event()
     connect_started = threading.Event()
-    connect_done = threading.Event()
+    refused = threading.Event()
+    callbacks_done = asyncio.Event()
+    abort_closes: list[str] = []
     fallback_closes: list[str] = []
     sessions: list[_FakeSession] = []
+    connect_futures: list[concurrent.futures.Future[Any]] = []
     loop = asyncio.get_running_loop()
-    loop_thread = threading.current_thread()
     real_call_soon_threadsafe = loop.call_soon_threadsafe
+    real_wrap_future = asyncio.wrap_future
 
     class _FallbackFailingCloseSession(_FakeSession):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -487,23 +490,25 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
             return self.info
 
         def close(self) -> None:
-            if threading.current_thread() is loop_thread:
-                fallback_closes.append(loop_thread.name)
-                raise error("close failed")
+            if not refused.is_set():
+                abort_closes.append(threading.current_thread().name)
+                return
+            fallback_closes.append(threading.current_thread().name)
+            raise error("close failed")
 
     def _refuse_backstop(fn: Callable[..., None], *args: Any) -> Any:
         if sessions and args == (sessions[0],):
+            refused.set()
             raise RuntimeError("Event loop is closed")
-        if (
-            connect_started.is_set()
-            and len(args) == 2
-            and isinstance(args[1], concurrent.futures.Future)
-        ):
-            connect_done.set()
         return real_call_soon_threadsafe(fn, *args)
+
+    def _record_wrap_future(future: Any, **kwargs: Any) -> Any:
+        connect_futures.append(future)
+        return real_wrap_future(future, **kwargs)
 
     monkeypatch.setattr(session_mod, "Session", _FallbackFailingCloseSession)
     monkeypatch.setattr(loop, "call_soon_threadsafe", _refuse_backstop)
+    monkeypatch.setattr(asyncio, "wrap_future", _record_wrap_future)
     task = asyncio.create_task(
         kernel.connect(
             linking.E27LinkKeys("aa", "bb", "cc"),
@@ -513,13 +518,19 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
     )
     try:
         await until(connect_started.is_set)
+        assert len(connect_futures) == 1
         task.cancel()
-        allow_connect.set()
-        assert connect_done.wait(timeout=2.0)
         with caplog.at_level(logging.ERROR, logger="concurrent.futures"):
             with pytest.raises(asyncio.CancelledError):
                 await task
-        assert fallback_closes == [loop_thread.name]
+            await until(lambda: bool(abort_closes))
+            connect_futures[0].add_done_callback(
+                lambda _cf: real_call_soon_threadsafe(callbacks_done.set)
+            )
+            allow_connect.set()
+            await callbacks_done.wait()
+        assert abort_closes == ["e27-connect-abort"]
+        assert len(fallback_closes) == 1
         reported = [
             r.exc_info[0] if r.exc_info else None
             for r in caplog.records
