@@ -9,11 +9,12 @@ that does not reach the connecting socket shows up as a timeout.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import errno
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -40,7 +41,8 @@ class _Keys:
 class _FakeSocket:
     """A socket whose ``connect``, ``recv`` and fake HELLO block until it is shut down.
 
-    As with a real socket, ``close()`` alone does not wake a blocked call.
+    As with a real socket, ``close()`` alone does not wake a blocked call, and
+    ``settimeout`` fails with EBADF only once the socket is closed.
     """
 
     def __init__(
@@ -65,7 +67,7 @@ class _FakeSocket:
     def settimeout(self, timeout: float | None) -> None:
         if self.on_settimeout is not None:
             self.on_settimeout(timeout)
-        if self.closed.is_set() or self.shut.is_set():
+        if self.closed.is_set():
             raise OSError(errno.EBADF, "Bad file descriptor")
         self.timeout = timeout
         if self.after_settimeout is not None:
@@ -414,6 +416,34 @@ def test_close_raises_when_the_lifecycle_lock_stays_held() -> None:
     assert s.state is DISCONNECTED
 
 
+class _HeldLock:
+    """A lifecycle lock held elsewhere for good: it records each wait asked of it."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+
+    def acquire(self, *, timeout: float) -> bool:
+        self.timeouts.append(timeout)
+        return False
+
+    def release(self) -> None:
+        raise AssertionError("release() without a successful acquire()")
+
+
+def test_close_waits_the_configured_lifecycle_lock_timeout() -> None:
+    lock = _HeldLock()
+    s = session_mod.Session(
+        _config(),
+        client_identity=linking.E27Identity("mn", "sn", "fw", "hw", "os"),
+        link_key_hex="cc" * 16,
+        lifecycle_lock=cast(threading.Lock, lock),
+        lifecycle_lock_timeout_s=0.05,
+    )
+    with pytest.raises(session_mod.SessionError, match="lifecycle lock contention timed out"):
+        s.close()
+    assert lock.timeouts == [0.05]
+
+
 def _kernel(monkeypatch: pytest.MonkeyPatch) -> tuple[E27Kernel, list[tuple[bool, str | None]]]:
     kernel = E27Kernel(skip_connect_bootstrap=True)
     monkeypatch.setattr(kernel, "load_features_blocking", lambda _modules=None: None)
@@ -488,3 +518,24 @@ async def test_kernel_cancelled_connect_closes_its_session_at_once(
     assert kernel.state.panel.connected is False
     assert events == []
     await kernel.close()
+
+
+@pytest.mark.parametrize("disable", ["auto_receive", "on_message"])
+def test_connect_starts_no_receiver_when_auto_receive_is_off(
+    monkeypatch: pytest.MonkeyPatch, disable: str
+) -> None:
+    sock = _FakeSocket()
+    _install(monkeypatch, sock)
+    before = _recv_threads()
+    run = _session()
+    if disable == "auto_receive":
+        run.session.cfg = dataclasses.replace(run.session.cfg, auto_receive=False)
+    else:
+        run.session.on_message = None
+    _connect(run)
+    try:
+        assert run.error is None
+        assert run.session.state is ACTIVE
+        assert _recv_threads() <= before
+    finally:
+        run.session.close()
