@@ -866,8 +866,9 @@ async def test_a_direct_write_that_raises_on_the_current_session_still_disconnec
     err = session_mod.SessionIOError("write raised")
     current.raise_sends = err
     seq, future, sent = _direct_waiter(link)
-    with pytest.raises(KernelError):
+    with pytest.raises(KernelError) as raised:
         _write_direct(link, seq)
+    assert raised.value.__cause__ is err
     assert current.disconnects == [err]
     assert sent.is_set()
     await until(future.done)

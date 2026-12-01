@@ -90,7 +90,7 @@ SLEEP_CEILING: dict[str, int] = {
     "test/test_keepalive_stats.py": 2,
     "test/test_keepalive_stats_issue95.py": 2,
     "test/test_keepalive_two_miss.py": 10,
-    "test/test_kernel_extra.py": 5,
+    "test/test_kernel_extra.py": 3,
     "test/test_kernel_request_state.py": 6,
     "test/test_light_status_derivation.py": 4,
     "test/test_live_e27_bypass_events.py": 2,

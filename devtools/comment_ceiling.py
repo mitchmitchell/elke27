@@ -42,7 +42,7 @@ COMMENT_CEILING: dict[str, int] = {
     "src/elke27_lib/outbound_loop.py": 3,
     "src/elke27_lib/presentation_loop.py": 15,
     "src/elke27_lib/provisioning.py": 3,
-    "src/elke27_lib/session_thread.py": 46,
+    "src/elke27_lib/session_thread.py": 45,
     "src/elke27_lib/states.py": 44,
     "src/elke27_lib/tstat_units.py": 2,
     "src/elke27_lib/types.py": 5,

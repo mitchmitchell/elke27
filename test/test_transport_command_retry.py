@@ -52,6 +52,9 @@ class _FakeSession:
 
         self.state = SessionState.DISCONNECTED
 
+    def close(self) -> None:
+        return None
+
     def send_json(
         self,
         msg: dict[str, Any],
