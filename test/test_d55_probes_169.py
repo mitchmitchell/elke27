@@ -199,7 +199,9 @@ def test_yaml_hash_needs_whitespace_and_quotes_open_after_list_punctuation(
     tmp_path: Path,
 ) -> None:
     yml = tmp_path / "w.yml"
-    yml.write_text("a: b#c\n- 'a # b'\nk: ['a # b', 'c # d']\nm: {x: 'p # q'}\n", encoding="utf-8")
+    yml.write_text(
+        "a: b#c\nl:\n  - 'a # b'\nk: ['a # b', 'c # d']\nm: {x: 'p # q'}\n", encoding="utf-8"
+    )
     assert loopcheck.disallowed_comments(yml, yml.read_text(encoding="utf-8")) == []
 
 
@@ -385,6 +387,58 @@ def test_yaml_the_scanner_rejects_raises(tmp_path: Path, source: str, line: int)
 def test_yaml_file_the_scanner_rejects_fails_the_comment_rule(tmp_path: Path) -> None:
     cfg = _repo(tmp_path, {"src/a.py": "x = 1\n", "src/w.yml": "a: 1\n"}, "")
     (tmp_path / "src" / "w.yml").write_text('a: "open  # c\n', encoding="utf-8")
+    findings = loopcheck.check_comments(loopcheck.Config.load(cfg))
+    assert [(f.path, f.code) for f in findings] == [("src/w.yml", "ELK006")]
+    assert "cannot scan for comments: does not scan as YAML" in findings[0].message
+
+
+@pytest.mark.parametrize(
+    ("source", "line"),
+    [
+        ("a: [1\n", 2),
+        ("a: {b\n", 2),
+        ("a: [1", 1),
+        ("a: {b", 1),
+        ("a: [1\nb: 2 # trailing words here\n", 2),
+        ("a: {b\nc: 2 # trailing words here\n", 2),
+        ("a: [1, {b: 2]\n", 1),
+    ],
+    ids=[
+        "open-bracket",
+        "open-brace",
+        "open-bracket-no-newline",
+        "open-brace-no-newline",
+        "comment-after-open-bracket",
+        "comment-after-open-brace",
+        "mismatched-close",
+    ],
+)
+def test_yaml_that_scans_but_does_not_parse_raises(tmp_path: Path, source: str, line: int) -> None:
+    """#192: an unclosed or mismatched flow collection fails closed."""
+    with pytest.raises(loopcheck.CommentScanError, match="does not scan as YAML") as raised:
+        loopcheck.disallowed_comments(tmp_path / "w.yml", source)
+    assert raised.value.line == line
+
+
+@pytest.mark.parametrize(
+    ("source", "comments"),
+    [
+        ("--- a\n--- b  # c\n", [(2, "# c")]),
+        ("a: !secret x  # c\n", [(1, "# c")]),
+        ("a: *nope  # c\n", [(1, "# c")]),
+    ],
+    ids=["multi-document", "custom-tag", "undefined-alias"],
+)
+def test_yaml_the_parser_accepts_still_reports_comments(
+    tmp_path: Path, source: str, comments: list[tuple[int, str]]
+) -> None:
+    """#192: parsing must not reject multi-document files, custom tags, or undefined aliases."""
+    assert loopcheck.disallowed_comments(tmp_path / "w.yml", source) == comments
+
+
+def test_yaml_file_the_parser_rejects_fails_the_comment_rule(tmp_path: Path) -> None:
+    cfg = _repo(tmp_path, {"src/a.py": "x = 1\n", "src/w.yml": "a: 1\n"}, "")
+    (tmp_path / "src" / "w.yml").write_text("a: [1\n", encoding="utf-8")
     findings = loopcheck.check_comments(loopcheck.Config.load(cfg))
     assert [(f.path, f.code) for f in findings] == [("src/w.yml", "ELK006")]
     assert "cannot scan for comments: does not scan as YAML" in findings[0].message

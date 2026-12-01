@@ -24,8 +24,8 @@ or directly above it. The settings that take a reason are the keys in
 vendored copy's config, such as HACS) can say why each path is excluded. Docstrings,
 strings, YAML block scalars (``|``/``>``) and multi-line quoted YAML scalars are not
 comments (YAML token spans come from ``yaml.scan``). A file that cannot be scanned
-(Python that does not tokenize, YAML the scanner rejects) is an ELK006 finding, so the
-rule fails closed. Every other comment counts
+(Python that does not tokenize, YAML the scanner or the parser rejects) is an ELK006
+finding, so the rule fails closed. Every other comment counts
 toward the ceiling (path -> count: ``COMMENT_CEILING`` in ``comment_ceiling_file``, or
 an inline ``comment_ceiling`` table); a file above its entry fails with one
 finding per comment, and a file below it fails until the entry is lowered. With
@@ -769,11 +769,14 @@ def _yaml_comments(source: str) -> list[tuple[int, str]]:
     Token spans come from ``yaml.scan``, so scalars of every style (plain, quoted,
     block, multi-line) hide the ``#`` inside them (``_yaml_span``). Any ``#`` outside every token
     starts a comment that runs to the end of its line (the scanner itself only lets a
-    comment start there).
-    Raises ``CommentScanError`` when the scanner rejects the file.
+    comment start there). After a successful scan, ``yaml.parse`` is fully consumed so
+    YAML the parser rejects (an unclosed flow collection) also raises.
+    Raises ``CommentScanError`` when the scanner or the parser rejects the file.
     """
     try:
         spans = [_yaml_span(source, token) for token in yaml.scan(source)]
+        for _ in yaml.parse(source):
+            pass
     except yaml.MarkedYAMLError as error:
         mark = error.problem_mark or error.context_mark
         line = mark.line + 1 if mark is not None else 1
@@ -848,7 +851,7 @@ def disallowed_comments(path: Path, source: str) -> list[tuple[int, str]]:
     """``(line, comment)`` for each ELK006 comment in one file.
 
     Raises ``CommentScanError`` for Python source that does not tokenize or YAML that
-    does not scan, so the rule fails closed instead of reporting no comments. Its line
+    does not scan or parse, so the rule fails closed instead of reporting no comments. Its line
     is the tokenizer's, capped at the last line (tokenizers differ across Python
     versions on where EOF errors sit).
     """
