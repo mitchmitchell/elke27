@@ -119,6 +119,39 @@ async def test_immediate_reply_uses_confirmed_send_time_not_now(
 
 
 @pytest.mark.asyncio
+async def test_round_trip_is_measured_from_the_confirmed_send_not_the_last_receive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    session = await link.connect()
+    link.advance(120.0)
+    await link.check_link()
+    session.confirm(0)
+    link.advance(0.250)
+    session.reply(0)
+    await _finished(link, "replies")
+    stats = link.stats
+    assert stats.last_round_trip_s == pytest.approx(0.250)
+    assert stats.max_round_trip_s == pytest.approx(0.250)
+    assert_keepalive_invariants(stats)
+
+
+@pytest.mark.asyncio
+async def test_inbound_frame_stamps_last_message_at_with_the_kernel_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    link = keepalive_link(monkeypatch)
+    session = await link.connect()
+    link.advance(42.0)
+    await link.check_link()
+    session.confirm(0)
+    link.advance(0.5)
+    session.reply(0)
+    await _finished(link, "replies")
+    assert link.kernel.state.panel.last_message_at == pytest.approx(link.clock.now())
+
+
+@pytest.mark.asyncio
 async def test_unsent_probe_and_unrelated_inbound_does_not_count_reply_or_rtt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
