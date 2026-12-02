@@ -471,10 +471,14 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
     connect_started = threading.Event()
     refused = threading.Event()
     callbacks_done = asyncio.Event()
+    callback_order: list[str] = []
     abort_closes: list[str] = []
     fallback_closes: list[str] = []
     sessions: list[_FakeSession] = []
     connect_futures: list[concurrent.futures.Future[Any]] = []
+    original_add_done_callback: list[
+        Callable[[Callable[[concurrent.futures.Future[Any]], object]], None]
+    ] = []
     loop = asyncio.get_running_loop()
     real_call_soon_threadsafe = loop.call_soon_threadsafe
     real_wrap_future = asyncio.wrap_future
@@ -502,9 +506,28 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
             raise RuntimeError("Event loop is closed")
         return real_call_soon_threadsafe(fn, *args)
 
-    def _record_wrap_future(future: Any, **kwargs: Any) -> Any:
+    def _record_wrap_future(
+        future: concurrent.futures.Future[Any], **kwargs: Any
+    ) -> asyncio.Future[Any]:
         connect_futures.append(future)
-        return real_wrap_future(future, **kwargs)
+        real_add = future.add_done_callback
+        original_add_done_callback.append(real_add)
+        inside_wrap = True
+
+        def _tracked_add(callback: Callable[[concurrent.futures.Future[Any]], object]) -> None:
+            label = "wrap_future" if inside_wrap else "kernel"
+
+            def _labeled(cf: concurrent.futures.Future[Any]) -> object:
+                callback_order.append(label)
+                return callback(cf)
+
+            real_add(_labeled)
+
+        monkeypatch.setattr(future, "add_done_callback", _tracked_add)
+        try:
+            return real_wrap_future(future, **kwargs)
+        finally:
+            inside_wrap = False
 
     monkeypatch.setattr(session_mod, "Session", _FallbackFailingCloseSession)
     monkeypatch.setattr(loop, "call_soon_threadsafe", _refuse_backstop)
@@ -524,12 +547,16 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
             with pytest.raises(asyncio.CancelledError):
                 await task
             await until(lambda: bool(abort_closes))
-            connect_futures[0].add_done_callback(
-                lambda _cf: real_call_soon_threadsafe(callbacks_done.set)
-            )
+
+            def _test_done_callback(_cf: concurrent.futures.Future[Any]) -> None:
+                callback_order.append("test")
+                real_call_soon_threadsafe(callbacks_done.set)
+
+            original_add_done_callback[0](_test_done_callback)
             allow_connect.set()
-            await callbacks_done.wait()
+            await until(lambda: callbacks_done.is_set())
         assert abort_closes == ["e27-connect-abort"]
+        assert callback_order == ["wrap_future", "kernel", "test"]
         assert len(fallback_closes) == 1
         reported = [
             r.exc_info[0] if r.exc_info else None
