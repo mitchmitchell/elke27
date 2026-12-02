@@ -129,7 +129,7 @@ async def test_round_trip_is_measured_from_the_confirmed_send_not_the_last_recei
     session.confirm(0)
     link.advance(0.250)
     session.reply(0)
-    await until(lambda: link.stats.replies >= 1)
+    await _finished(link, "replies")
     stats = link.stats
     assert stats.last_round_trip_s == pytest.approx(0.250)
     assert stats.max_round_trip_s == pytest.approx(0.250)
@@ -137,7 +137,7 @@ async def test_round_trip_is_measured_from_the_confirmed_send_not_the_last_recei
 
 
 @pytest.mark.asyncio
-async def test_every_inbound_frame_stamps_last_message_at_with_the_kernel_clock(
+async def test_inbound_frame_stamps_last_message_at_with_the_kernel_clock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     link = keepalive_link(monkeypatch)
@@ -147,7 +147,7 @@ async def test_every_inbound_frame_stamps_last_message_at_with_the_kernel_clock(
     session.confirm(0)
     link.advance(0.5)
     session.reply(0)
-    await until(lambda: link.stats.replies >= 1)
+    await _finished(link, "replies")
     assert link.kernel.state.panel.last_message_at == pytest.approx(link.clock.now())
 
 
