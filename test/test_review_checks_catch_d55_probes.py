@@ -25,7 +25,7 @@ TODAY = dt.date(2026, 11, 24)
     ],
     ids=["module-alias", "attribute-chain", "no-args", "ellipsis-body", "bare-except"],
 )
-def test_each_form_counts_once(source: str, count: int) -> None:
+def test_each_form_count(source: str, count: int) -> None:
     assert len(catchcheck.sites(source, TODAY)) == count
 
 
@@ -55,6 +55,20 @@ def test_each_form_counts_once(source: str, count: int) -> None:
 def test_only_contextlib_suppress_counts(source: str, count: int) -> None:
     """#190: an attribute call counts only as ``suppress`` on the contextlib module or an alias."""
     assert len(catchcheck.sites(source, TODAY)) == count
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os\nos.suppress(OSError)\n",
+        "import os as cl\ncl.suppress(OSError)\n",
+        "import contextlib, os\nos.suppress(OSError)\n",
+    ],
+    ids=["other-module", "other-module-alias", "mixed-import"],
+)
+def test_only_a_contextlib_import_makes_a_module_alias(source: str) -> None:
+    """#190: an import of any module but contextlib must not make its name a suppress receiver."""
+    assert catchcheck.sites(source, TODAY) == []
 
 
 def test_file_dropped_from_scan_still_fails_until_ceiling_is_lowered() -> None:
