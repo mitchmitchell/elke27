@@ -476,9 +476,6 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
     fallback_closes: list[str] = []
     sessions: list[_FakeSession] = []
     connect_futures: list[concurrent.futures.Future[Any]] = []
-    original_add_done_callback: list[
-        Callable[[Callable[[concurrent.futures.Future[Any]], object]], None]
-    ] = []
     loop = asyncio.get_running_loop()
     real_call_soon_threadsafe = loop.call_soon_threadsafe
     real_wrap_future = asyncio.wrap_future
@@ -511,7 +508,6 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
     ) -> asyncio.Future[Any]:
         connect_futures.append(future)
         real_add = future.add_done_callback
-        original_add_done_callback.append(real_add)
         inside_wrap = True
 
         def _tracked_add(callback: Callable[[concurrent.futures.Future[Any]], object]) -> None:
@@ -552,9 +548,9 @@ async def test_a_cancelled_connect_fallback_close_reports_only_unexpected_errors
                 callback_order.append("test")
                 real_call_soon_threadsafe(callbacks_done.set)
 
-            original_add_done_callback[0](_test_done_callback)
+            concurrent.futures.Future.add_done_callback(connect_futures[0], _test_done_callback)
             allow_connect.set()
-            await until(lambda: callbacks_done.is_set())
+            await until(callbacks_done.is_set)
         assert abort_closes == ["e27-connect-abort"]
         assert callback_order == ["wrap_future", "kernel", "test"]
         assert len(fallback_closes) == 1
