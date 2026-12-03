@@ -86,7 +86,7 @@ SLEEP_CEILING: dict[str, int] = {
     "test/test_e27_async_execute_seq.py": 3,
     "test/test_e27_configured_names_live.py": 7,
     "test/test_e27_link_raw_buffers.py": 3,
-    "test/test_keepalive_probe_deadline.py": 10,
+    "test/test_keepalive_probe_deadline.py": 7,
     "test/test_keepalive_stats.py": 2,
     "test/test_keepalive_stats_issue95.py": 2,
     "test/test_keepalive_two_miss.py": 10,
