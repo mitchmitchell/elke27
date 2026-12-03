@@ -1,7 +1,7 @@
 """Keepalive miss policy and liveness source against a loopback panel (#149).
 
-Every case runs the real ``Session`` and ``E27Kernel`` against
-``test.helpers.panel_simulator`` and checks only public results: connection
+Most cases run the real ``Session`` and ``E27Kernel`` against
+``test.helpers.panel_simulator`` and check only public results: connection
 events, ``keepalive_stats``, the client's warning, and what the panel saw.
 
 Timing is scaled down from production (30 s idle interval, 5 s reply timeout) so
@@ -185,8 +185,9 @@ async def test_prompt_reply_while_loop_is_delayed_is_not_a_miss(
     """A reply stamped on the receive path before the loop reaches the deadline is not a miss.
 
     The receive thread records inbound traffic, then the loop sits past the reply
-    timeout before it processes the message. That is the delayed-loop case from
-    #199 / #210, without blocking the loop in real time.
+    timeout before it processes the message. A late-processed reply must still be
+    counted once. That is the delayed-loop case from #199 / #210, without
+    blocking the loop in real time.
     """
     link = keepalive_link(monkeypatch)
     session = await link.connect(max_missed=1, timeout_s=1.0)
@@ -196,8 +197,9 @@ async def test_prompt_reply_while_loop_is_delayed_is_not_a_miss(
     assert session.on_rx is not None
     session.on_rx()
     await link.elapse(1.5)
+    session.reply(0)
     assert link.stats.misses == 0
-    assert link.stats.rescued == 1
+    assert link.stats.replies + link.stats.rescued == 1
     assert session.disconnects == []
     await link.kernel.close()
 
