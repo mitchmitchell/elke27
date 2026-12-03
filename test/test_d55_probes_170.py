@@ -277,3 +277,13 @@ def test_main_takes_the_date_it_is_given(tmp_path: Path, no_ceiling: None) -> No
         )
         == 1
     )
+
+
+def test_findings_include_the_rejection_reason() -> None:
+    marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-11-01, approved by Mitch Mitchell)"
+    source = f"import time\ntime.sleep(1)  {marker}\n"
+    found = {"test/a.py": sleepcheck.sites(source, False, TODAY)}
+    reason = found["test/a.py"][0].rejection
+    assert reason == "exception expired on 2026-11-01"
+    out = sleepcheck.findings(found, {"test/a.py": 1})
+    assert reason in out[0]
