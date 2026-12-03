@@ -207,12 +207,11 @@ def test_main_baseline_replaces_the_frozen_ceiling(tmp_path: Path, no_ceiling: N
 def test_main_honours_a_marker_valid_today_and_rejects_an_expired_one(
     tmp_path: Path, no_ceiling: None
 ) -> None:
-    today = TODAY
     mark = (
         "# noqa: ELK204 -- live panel needs settle time (expires {d}, approved by Mitch Mitchell)"
     )
-    ok = mark.format(d=(today + dt.timedelta(days=1)).isoformat())
-    old = mark.format(d=(today - dt.timedelta(days=1)).isoformat())
+    ok = mark.format(d=(TODAY + dt.timedelta(days=1)).isoformat())
+    old = mark.format(d=(TODAY - dt.timedelta(days=1)).isoformat())
     good = _tree(tmp_path / "good", {"test/a.py": f"import time\ntime.sleep(1)  {ok}\n"})
     bad = _tree(tmp_path / "bad", {"test/a.py": f"import time\ntime.sleep(1)  {old}\n"})
     assert sleepcheck.main(["--root", str(good)], today=TODAY) == 0
@@ -255,7 +254,7 @@ def test_rejection_is_carried_as_data_not_found_in_the_text() -> None:
     marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-11-01, approved by Mitch Mitchell)"
     source = f"import time\ntime.sleep(1)  {marker}\ntime.sleep(2)\n"
     rejected, plain = sleepcheck.sites(source, False, TODAY)
-    assert rejected.rejection
+    assert rejected.rejection == "exception expired on 2026-11-01"
     assert plain.rejection is None
     assert "exception rejected" not in rejected.text
 

@@ -231,7 +231,7 @@ def sites(source: str, in_src: bool, today: dt.date) -> list[Site]:
     for line, text in sorted(found):
         skip, problem = allow.verdict(markers, line, CODE)
         if not skip:
-            kept.append(Site(line, text, problem or None))
+            kept.append(Site(line, text, problem))
     return kept
 
 
