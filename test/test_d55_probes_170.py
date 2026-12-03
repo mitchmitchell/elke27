@@ -13,11 +13,12 @@ from test.helpers import gates
 from test.helpers.devtools import load
 
 sleepcheck = load("sleepcheck")
+Site = sleepcheck.Site
 TODAY = dt.date(2026, 11, 24)
 
 
 def _lines(source: str, in_src: bool = False) -> list[int]:
-    return [line for line, _ in sleepcheck.sites(source, in_src, TODAY)]
+    return [site.line for site in sleepcheck.sites(source, in_src, TODAY)]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +130,7 @@ def test_two_rejected_sites_are_both_reported() -> None:
 
 def test_unrejected_site_at_the_ceiling_has_no_rejection_text() -> None:
     found = {"test/a.py": sleepcheck.sites("import time\ntime.sleep(1)\n", False, TODAY)}
-    assert "exception rejected" not in found["test/a.py"][0][1]
+    assert "exception rejected" not in found["test/a.py"][0].text
 
 
 def test_ceiling_entry_for_a_file_with_no_sites_fails() -> None:
@@ -139,7 +140,7 @@ def test_ceiling_entry_for_a_file_with_no_sites_fails() -> None:
 
 
 def test_unlisted_file_fails_above_zero() -> None:
-    found = {"test/new.py": [(4, "time.sleep(); wait on a gate or drive the clock")]}
+    found = {"test/new.py": [Site(4, "time.sleep(); wait on a gate or drive the clock")]}
     assert sleepcheck.findings(found, {}) == [
         "test/new.py:4 ELK204 time.sleep(); wait on a gate or drive the clock (1 sites, ceiling 0)"
     ]
@@ -163,9 +164,9 @@ def test_main_exits_one_on_an_unlisted_site_and_zero_on_a_clean_tree(
 ) -> None:
     dirty = _tree(tmp_path / "dirty", {"test/a.py": "import time\ntime.sleep(1)\n", "src/x.py": ""})
     clean = _tree(tmp_path / "clean", {"test/a.py": "x = 1\n", "src/x.py": ""})
-    assert sleepcheck.main(["--root", str(dirty)]) == 1
+    assert sleepcheck.main(["--root", str(dirty)], today=TODAY) == 1
     assert "test/a.py:2 ELK204" in capsys.readouterr().out
-    assert sleepcheck.main(["--root", str(clean)]) == 0
+    assert sleepcheck.main(["--root", str(clean)], today=TODAY) == 0
     assert "sleepcheck: 0 finding(s)" in capsys.readouterr().out
 
 
@@ -174,22 +175,22 @@ def test_main_scans_src_recursively_and_flags_only_the_yield_seam(
 ) -> None:
     seam = _tree(tmp_path / "seam", {"src/pkg/x.py": "import asyncio\nasyncio.sleep(0)\n"})
     clock = _tree(tmp_path / "clock", {"src/pkg/x.py": "import time\nt = time.monotonic()\n"})
-    assert sleepcheck.main(["--root", str(seam)]) == 1
-    assert sleepcheck.main(["--root", str(clock)]) == 0
+    assert sleepcheck.main(["--root", str(seam)], today=TODAY) == 1
+    assert sleepcheck.main(["--root", str(clock)], today=TODAY) == 0
 
 
 def test_main_scans_test_subdirectories_but_not_fixtures(tmp_path: Path, no_ceiling: None) -> None:
     nested = _tree(tmp_path / "n", {"test/sub/deep/a.py": "import time\ntime.sleep(1)\n"})
     fixtures = _tree(tmp_path / "f", {"test/fixtures/a.py": "import time\ntime.sleep(1)\n"})
-    assert sleepcheck.main(["--root", str(nested)]) == 1
-    assert sleepcheck.main(["--root", str(fixtures)]) == 0
+    assert sleepcheck.main(["--root", str(nested)], today=TODAY) == 1
+    assert sleepcheck.main(["--root", str(fixtures)], today=TODAY) == 0
 
 
 def test_main_counts_prints_the_ceiling_lines(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], no_ceiling: None
 ) -> None:
     root = _tree(tmp_path, {"test/a.py": "import time\ntime.sleep(1)\ntime.sleep(2)\n"})
-    assert sleepcheck.main(["--root", str(root), "--counts"]) == 0
+    assert sleepcheck.main(["--root", str(root), "--counts"], today=TODAY) == 0
     assert capsys.readouterr().out == '    "test/a.py": 2,\n'
 
 
@@ -198,15 +199,15 @@ def test_main_baseline_replaces_the_frozen_ceiling(tmp_path: Path, no_ceiling: N
     head = _tree(tmp_path / "head", body)
     same = _tree(tmp_path / "same", body)
     fewer = _tree(tmp_path / "fewer", {"test/a.py": "x = 1\n"})
-    assert sleepcheck.main(["--root", str(head)]) == 1
-    assert sleepcheck.main(["--root", str(head), "--baseline", str(same)]) == 0
-    assert sleepcheck.main(["--root", str(head), "--baseline", str(fewer)]) == 1
+    assert sleepcheck.main(["--root", str(head)], today=TODAY) == 1
+    assert sleepcheck.main(["--root", str(head), "--baseline", str(same)], today=TODAY) == 0
+    assert sleepcheck.main(["--root", str(head), "--baseline", str(fewer)], today=TODAY) == 1
 
 
 def test_main_honours_a_marker_valid_today_and_rejects_an_expired_one(
     tmp_path: Path, no_ceiling: None
 ) -> None:
-    today = dt.date.today()
+    today = TODAY
     mark = (
         "# noqa: ELK204 -- live panel needs settle time (expires {d}, approved by Mitch Mitchell)"
     )
@@ -214,8 +215,8 @@ def test_main_honours_a_marker_valid_today_and_rejects_an_expired_one(
     old = mark.format(d=(today - dt.timedelta(days=1)).isoformat())
     good = _tree(tmp_path / "good", {"test/a.py": f"import time\ntime.sleep(1)  {ok}\n"})
     bad = _tree(tmp_path / "bad", {"test/a.py": f"import time\ntime.sleep(1)  {old}\n"})
-    assert sleepcheck.main(["--root", str(good)]) == 0
-    assert sleepcheck.main(["--root", str(bad), "--baseline", str(good)]) == 1
+    assert sleepcheck.main(["--root", str(good)], today=TODAY) == 0
+    assert sleepcheck.main(["--root", str(bad), "--baseline", str(good)], today=TODAY) == 1
 
 
 def test_lint_runs_sleepcheck(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -248,3 +249,31 @@ async def test_wait_future_message_names_the_step() -> None:
     future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
     with pytest.raises(AssertionError, match="ack did not resolve within 0.01s"):
         await gates.wait_future(future, "ack", timeout_s=0.01)
+
+
+def test_rejection_is_carried_as_data_not_found_in_the_text() -> None:
+    marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-11-01, approved by Mitch Mitchell)"
+    source = f"import time\ntime.sleep(1)  {marker}\ntime.sleep(2)\n"
+    rejected, plain = sleepcheck.sites(source, False, TODAY)
+    assert rejected.rejection
+    assert plain.rejection is None
+    assert "exception rejected" not in rejected.text
+
+
+def test_site_text_that_looks_like_a_rejection_is_not_reported_at_the_ceiling() -> None:
+    text = "time.sleep()" + sleepcheck.REJECTED + "x)"
+    found = {"test/a.py": [Site(2, text)]}
+    assert sleepcheck.findings(found, {"test/a.py": 1}) == []
+
+
+def test_main_takes_the_date_it_is_given(tmp_path: Path, no_ceiling: None) -> None:
+    marker = "# noqa: ELK204 -- live panel needs settle time (expires 2026-12-01, approved by Mitch Mitchell)"
+    tree = _tree(tmp_path / "t", {"test/a.py": f"import time\ntime.sleep(1)  {marker}\n"})
+    baseline = _tree(tmp_path / "b", {"test/a.py": "x = 1\n"})
+    assert sleepcheck.main(["--root", str(tree)], today=dt.date(2026, 11, 30)) == 0
+    assert (
+        sleepcheck.main(
+            ["--root", str(tree), "--baseline", str(baseline)], today=dt.date(2026, 12, 2)
+        )
+        == 1
+    )
