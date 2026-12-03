@@ -61,6 +61,7 @@ from elke27_lib.session_thread import (
 from elke27_lib.states import AreaState, CsmSnapshot, ZoneState, update_csm_snapshot
 from elke27_lib.types import ArmMode, LinkKeys
 from test.helpers.internal import get_kernel
+from test.helpers.virtual_time import START_S, virtual_clock, virtual_time
 
 
 def _event_base(kind: str, *, classification: str = "LOCAL") -> dict[str, Any]:
@@ -294,7 +295,8 @@ async def test_async_discover_link_connect_paths(monkeypatch: pytest.MonkeyPatch
         await client.async_connect("h", 1, LinkKeys("a", "b", "c"))
 
 
-@pytest.mark.asyncio
+@pytest.mark.timeout(3)
+@virtual_time
 async def test_async_refresh_csm_and_domain_config(monkeypatch: pytest.MonkeyPatch) -> None:
     kernel = E27Kernel()
     client = Elke27Client(kernel=kernel)
@@ -333,6 +335,7 @@ async def test_async_refresh_csm_and_domain_config(monkeypatch: pytest.MonkeyPat
     assert called["area"] == 1
     with pytest.raises(Elke27InvalidArgument):
         await client.async_refresh_domain_config("bad")
+    assert virtual_clock().now - START_S == pytest.approx(kernel.request_timeout_s)
 
 
 def test_safe_request_and_set_output(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -16,9 +16,12 @@ import pytest
 
 from elke27_lib import linking_thread as linking
 from elke27_lib import session_thread as session_mod
+from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import E27Kernel, KeepaliveStats, KeepaliveTestHooks
 from elke27_lib.outbound_loop import OutboundPriority
+from test.helpers.gates import wait_event
 from test.helpers.keepalive_seam import MonotonicTestClock
+from test.helpers.virtual_time import virtual_clock
 
 KEYS = linking.E27LinkKeys("aa", "bb", "cc")
 IDENTITY = linking.E27Identity("mn", "sn", "fw", "hw", "os")
@@ -49,6 +52,7 @@ class PanelLink:
             session_id=1, session_key_hex="00", session_hmac_hex="11"
         )
         self.sent: list[tuple[Mapping[str, Any], Callable[[float], None] | None]] = []
+        self.frame_sent = asyncio.Event()
         self.on_fails: list[Callable[[BaseException], None] | None] = []
         self.disconnects: list[Exception | None] = []
         self.cancelled: list[int] = []
@@ -98,6 +102,7 @@ class PanelLink:
                 on_fail(session_mod.SessionIOError("send failed"))
             return
         self.sent.append((obj, on_sent))
+        self.frame_sent.set()
         self.on_fails.append(on_fail)
         if self.confirm_soon and on_sent is not None:
             asyncio.get_running_loop().call_soon(on_sent, 0.0)
@@ -112,6 +117,12 @@ class PanelLink:
     def close(self) -> None:
         self.closes += 1
         self.state = session_mod.SessionState.DISCONNECTED
+
+    async def frames(self, count: int) -> None:
+        """Wait until the link holds ``count`` frames, failing by name when none more comes."""
+        while len(self.sent) < count:
+            self.frame_sent.clear()
+            await wait_event(self.frame_sent, f"frame {len(self.sent)} of {count}")
 
     def seq(self, index: int) -> int:
         return int(self.sent[index][0]["seq"])
@@ -170,6 +181,8 @@ class KeepaliveLink:
     """Delays passed to the keepalive sleep hook, in call order."""
     deadline_fired: list[asyncio.Event] = field(default_factory=list)
     """Set when the matching ``schedule`` callback has run."""
+    disconnect_seen: asyncio.Event = field(default_factory=asyncio.Event)
+    """Set when the kernel publishes a lost connection."""
 
     @property
     def session(self) -> PanelLink:
@@ -215,6 +228,7 @@ class KeepaliveLink:
         timeout_s: float = TIMEOUT_S,
     ) -> PanelLink:
         self.monkeypatch.setattr(session_mod, "Session", self._new_link)
+        self.kernel.subscribe(self._note_event, kinds=[ConnectionStateChanged.KIND])
         cfg = session_mod.SessionConfig(
             host="198.51.100.1",
             port=1,
@@ -225,6 +239,19 @@ class KeepaliveLink:
         )
         await self.kernel.connect(KEYS, session_config=cfg, client_identity=IDENTITY)
         return self.session
+
+    def _note_event(self, evt: Event) -> None:
+        if isinstance(evt, ConnectionStateChanged) and not evt.connected:
+            self.disconnect_seen.set()
+
+    async def elapse(self, dt: float) -> None:
+        """Let ``dt`` seconds pass on the kernel clock, the reply deadlines and the loop.
+
+        Only for a test decorated with ``@virtual_time``.
+        """
+        virtual_clock()
+        self.advance(dt)
+        await asyncio.sleep(dt)
 
     async def check_link(self, *, frames: int = 1) -> None:
         """Ask for a probe now and wait until the link holds ``frames`` frames."""
