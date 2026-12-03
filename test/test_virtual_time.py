@@ -119,3 +119,46 @@ async def test_idle_loop_with_no_timer_blocks_instead_of_spinning() -> None:
     assert await done == "done"
     worker.join()
     assert clock.selects - before < 20
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_a_non_virtual_clock_with_a_timer_pending_blocks_instead_of_spinning() -> None:
+    """When virtual is false and a timer is pending, select must block, not jump and spin.
+
+    A raw thread wakes the loop after a short pause. executor_pending stays 0, so
+    only the not-virtual clause should stop a busy-spin over the remaining timer.
+    """
+    clock = virtual_clock()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[str] = loop.create_future()
+
+    def _finish_later() -> None:
+        _host_pause()
+        loop.call_soon_threadsafe(done.set_result, "done")
+
+    clock.virtual = False
+    loop.call_later(10.0, lambda: None)
+    worker = threading.Thread(target=_finish_later)
+    before = clock.selects
+    worker.start()
+    assert await done == "done"
+    worker.join()
+    assert clock.selects - before < 20
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.filterwarnings("error:The executor did not finishing joining:RuntimeWarning")
+@virtual_time
+async def test_loop_shutdown_joins_the_default_executor_without_a_timeout_warning() -> None:
+    """shutdown_default_executor must turn virtual off so the join waits in real time."""
+    await asyncio.to_thread(lambda: None)
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_loop_time_uses_real_time_when_the_clock_is_not_virtual() -> None:
+    """A timer scheduled after virtual is off must complete in real time, not hang."""
+    clock = virtual_clock()
+    clock.virtual = False
+    await asyncio.sleep(0.05)

@@ -33,7 +33,6 @@ class VirtualClock:
 
     def __init__(self) -> None:
         self.now = START_S
-        self.jumps = 0
         self.selects = 0
         self.executor_pending = 0
         self.virtual = True
@@ -52,7 +51,6 @@ class _JumpSelector(selectors.DefaultSelector):
         if ready or timeout <= 0:
             return ready
         self._clock.now += timeout
-        self._clock.jumps += 1
         return super().select(0)
 
 

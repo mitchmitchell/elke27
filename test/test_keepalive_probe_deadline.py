@@ -6,10 +6,13 @@ events, ``keepalive_stats``, and when the panel actually received each probe.
 The one documented exception, a probe stuck in the queue past the send wait, is
 exercised with a short ``KeepaliveTestHooks.send_wait_s``. The tests whose waiting
 is only on the send-wait timer (the 30 s production default, a wedged queue that
-disconnects, a probe failed by a disconnect, an abandoned probe) and the two on a
-write that lands right at the send-wait deadline use ``keepalive_link`` on a
-virtual loop clock instead, so neither their loop-pass order nor a host pause of
-the test machine can change the outcome (#199).
+disconnects, a probe failed by a disconnect, an abandoned probe) use
+``keepalive_link`` on a virtual loop clock, so a host pause of the test machine
+cannot change the outcome (#199). The two tests on a write that lands right at
+the send-wait deadline also use ``keepalive_link``, but on the default
+pytest-asyncio loop with ``send_wait_s=0.0`` and ``until()``, so their loop-pass
+order does not depend on a real delay; a host pause can still expire
+``until()``'s deadline (see #210).
 """
 
 from __future__ import annotations
@@ -207,6 +210,23 @@ async def test_production_send_wait_does_not_miss_a_probe_still_queued_after_fiv
     assert link.stats.misses == 1
     assert len(session.disconnects) == 1
     assert session.cancelled == [session.seq(0)]
+    await link.kernel.close()
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_unforced_probe_is_queued_once_the_idle_interval_elapses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe is due after the configured idle interval, without a forced link check."""
+    link = keepalive_link(monkeypatch, send_wait_s=30.0, sleep=asyncio.sleep)
+    session = await link.connect(interval_s=1.0)
+    assert session.sent == []
+    await link.elapse(0.9)
+    assert session.sent == []
+    await link.elapse(0.2)
+    await session.frames(1)
+    assert link.stats.probes_sent == 0
     await link.kernel.close()
 
 
