@@ -71,3 +71,51 @@ async def test_timers_fire_in_deadline_order_across_a_host_pause() -> None:
     _host_pause()
     await asyncio.gather(*tasks)
     assert order == ["early", "late"]
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_timer_armed_during_a_thread_call_is_not_jumped_over() -> None:
+    fired: list[str] = []
+    armed = asyncio.Event()
+
+    async def _timer() -> None:
+        armed.set()
+        await asyncio.sleep(1.0)
+        fired.append("timer")
+
+    task = asyncio.create_task(_timer())
+    await wait_event(armed, "timer armed")
+    await asyncio.to_thread(_host_pause)
+    assert fired == []
+    await task
+    assert fired == ["timer"]
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_waiting_on_a_thread_blocks_instead_of_spinning() -> None:
+    clock = virtual_clock()
+    before = clock.selects
+    await asyncio.to_thread(_host_pause)
+    assert clock.selects - before < 20
+    assert clock.executor_pending == 0
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_idle_loop_with_no_timer_blocks_instead_of_spinning() -> None:
+    clock = virtual_clock()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[str] = loop.create_future()
+
+    def _finish_later() -> None:
+        _host_pause()
+        loop.call_soon_threadsafe(done.set_result, "done")
+
+    worker = threading.Thread(target=_finish_later)
+    before = clock.selects
+    worker.start()
+    assert await done == "done"
+    worker.join()
+    assert clock.selects - before < 20
