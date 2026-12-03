@@ -6,7 +6,9 @@ events, ``keepalive_stats``, the client's warning, and what the panel saw.
 
 Timing is scaled down from production (30 s idle interval, 5 s reply timeout) so
 the suite stays fast. ``SCALE`` maps the production figures in the issue onto the
-test clock; the ratios between interval, timeout and loop delay are kept.
+test clock; the ratios between interval, timeout and loop delay are kept. The
+case of a prompt reply while the bound loop is delayed past the reply timeout
+uses ``keepalive_link`` on a virtual loop clock (#210).
 """
 
 from __future__ import annotations
@@ -26,8 +28,10 @@ from elke27_lib.client import Elke27Client
 from elke27_lib.events import ConnectionStateChanged, Event
 from elke27_lib.kernel_loop import E27Kernel, KeepaliveStats, KernelError
 from elke27_lib.session_thread import SessionIOError
+from test.helpers.keepalive_link import keepalive_link
 from test.helpers.panel_simulator import IDENTITY, LINK_KEYS, PanelSimulator
 from test.helpers.timers_first_loop import TimersFirstEventLoop
+from test.helpers.virtual_time import virtual_time
 
 SCALE = 0.2
 REPLY_TIMEOUT_S = 5.0 * SCALE
@@ -173,50 +177,29 @@ async def test_any_inbound_after_the_probe_rescues_a_missing_reply() -> None:
             await kernel.close()
 
 
-@pytest.mark.parametrize(
-    "loop_factory",
-    [asyncio.new_event_loop, TimersFirstEventLoop],
-    ids=["asyncio-loop", "timers-first-loop"],
-)
-@pytest.mark.parametrize(
-    "loop_delay_s",
-    [6.0 * SCALE, 20.0 * SCALE],
-    ids=["loop-delayed-6s", "loop-delayed-20s"],
-)
-def test_prompt_reply_while_loop_is_delayed_is_not_a_miss(
-    loop_factory: Callable[[], asyncio.AbstractEventLoop], loop_delay_s: float
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_prompt_reply_while_loop_is_delayed_is_not_a_miss(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The panel replies 0.2 s after the probe, while the bound loop is blocked
-    past the reply timeout. The receive thread saw the reply, so it is not a miss."""
-    outcome = _DelayOutcome()
+    """A reply stamped on the receive path before the loop reaches the deadline is not a miss.
 
-    async def _scenario() -> None:
-        loop = asyncio.get_running_loop()
-        with PanelSimulator() as panel:
-            panel.probe_reply_delay_s = 0.2
-
-            def _block_loop_after_probe() -> None:
-                loop.call_soon_threadsafe(loop.call_later, 0.02, time.sleep, loop_delay_s)
-
-            panel.on_probe = _block_loop_after_probe
-            kernel, events = await _connected_kernel(
-                panel, interval_s=30.0, timeout_s=REPLY_TIMEOUT_S
-            )
-            try:
-                kernel.request_link_check()
-                await _wait_for(lambda: panel.probes >= 1, timeout_s=5.0)
-                await asyncio.sleep(loop_delay_s + 0.3)
-                outcome.stats = kernel.keepalive_stats
-                outcome.drops = _drops(events)
-                outcome.probes = panel.probes
-            finally:
-                await kernel.close()
-
-    _run(loop_factory, _scenario)
-    assert outcome.drops == []
-    assert outcome.probes == 1
-    assert outcome.stats.misses == 0
-    assert outcome.stats.replies + outcome.stats.rescued == 1
+    The receive thread records inbound traffic, then the loop sits past the reply
+    timeout before it processes the message. That is the delayed-loop case from
+    #199 / #210, without blocking the loop in real time.
+    """
+    link = keepalive_link(monkeypatch)
+    session = await link.connect(max_missed=1, timeout_s=1.0)
+    await link.check_link()
+    session.confirm(0)
+    await link.elapse(0.2)
+    assert session.on_rx is not None
+    session.on_rx()
+    await link.elapse(1.5)
+    assert link.stats.misses == 0
+    assert link.stats.rescued == 1
+    assert session.disconnects == []
+    await link.kernel.close()
 
 
 @pytest.mark.asyncio

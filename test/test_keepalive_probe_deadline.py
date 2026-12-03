@@ -6,13 +6,10 @@ events, ``keepalive_stats``, and when the panel actually received each probe.
 The one documented exception, a probe stuck in the queue past the send wait, is
 exercised with a short ``KeepaliveTestHooks.send_wait_s``. The tests whose waiting
 is only on the send-wait timer (the 30 s production default, a wedged queue that
-disconnects, a probe failed by a disconnect, an abandoned probe) use
-``keepalive_link`` on a virtual loop clock, so a host pause of the test machine
-cannot change the outcome (#199). The two tests on a write that lands right at
-the send-wait deadline also use ``keepalive_link``, but on the default
-pytest-asyncio loop with ``send_wait_s=0.0`` and ``until()``, so their loop-pass
-order does not depend on a real delay; a host pause can still expire
-``until()``'s deadline (see #210).
+disconnects, a probe failed by a disconnect, an abandoned probe) and the two on
+a write that lands right at the send-wait deadline use ``keepalive_link`` on a
+virtual loop clock, so a host pause of the test machine cannot change the
+outcome (#199, #210).
 """
 
 from __future__ import annotations
@@ -222,6 +219,8 @@ async def test_unforced_probe_is_queued_once_the_idle_interval_elapses(
     link = keepalive_link(monkeypatch, send_wait_s=30.0, sleep=asyncio.sleep)
     session = await link.connect(interval_s=1.0)
     assert session.sent == []
+    await until(lambda: bool(link.delays))
+    assert link.delays[0] == pytest.approx(1.0, abs=0.05)
     await link.elapse(0.9)
     assert session.sent == []
     await link.elapse(0.2)
@@ -407,7 +406,6 @@ async def test_queued_probe_failed_by_disconnect_does_not_leak_future_exception(
         await wait_event(link.disconnect_seen, "link drop")
         await link.elapse(0.3)
         gc.collect()
-        gc.collect()
         assert link.stats.probes_sent == 0
         assert link.stats.probes_failed == 1
         assert leaked == []
@@ -436,7 +434,8 @@ async def test_queued_probe_failed_by_disconnect_is_not_counted_as_sent(
     await link.kernel.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@virtual_time
 async def test_probe_written_in_same_pass_as_send_wait_timeout_counts_as_sent(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -467,7 +466,8 @@ async def test_probe_written_in_same_pass_as_send_wait_timeout_counts_as_sent(
     await link.kernel.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@virtual_time
 async def test_probe_written_one_pass_after_send_wait_timeout_is_abandoned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

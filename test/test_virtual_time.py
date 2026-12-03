@@ -4,13 +4,34 @@ import threading
 import pytest
 
 from test.helpers.gates import wait_event
-from test.helpers.virtual_time import START_S, virtual_clock, virtual_time
+from test.helpers.virtual_time import START_S, VirtualClock, virtual_clock, virtual_time
 
 HOST_PAUSE_S = 0.3
 
 
 def _host_pause() -> None:
     threading.Event().wait(HOST_PAUSE_S)
+
+
+async def _assert_a_thread_wake_blocks(*, virtual: bool, pending_timer: bool) -> None:
+    """A raw thread wakes the loop after a short pause; select must not busy-spin."""
+    clock = virtual_clock()
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[str] = loop.create_future()
+
+    def _finish_later() -> None:
+        _host_pause()
+        loop.call_soon_threadsafe(done.set_result, "done")
+
+    clock.virtual = virtual
+    if pending_timer:
+        loop.call_later(10.0, lambda: None)
+    worker = threading.Thread(target=_finish_later)
+    before = clock.selects
+    worker.start()
+    assert await done == "done"
+    worker.join()
+    assert clock.selects - before < 20
 
 
 @pytest.mark.timeout(5)
@@ -105,20 +126,7 @@ async def test_waiting_on_a_thread_blocks_instead_of_spinning() -> None:
 @pytest.mark.timeout(5)
 @virtual_time
 async def test_idle_loop_with_no_timer_blocks_instead_of_spinning() -> None:
-    clock = virtual_clock()
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[str] = loop.create_future()
-
-    def _finish_later() -> None:
-        _host_pause()
-        loop.call_soon_threadsafe(done.set_result, "done")
-
-    worker = threading.Thread(target=_finish_later)
-    before = clock.selects
-    worker.start()
-    assert await done == "done"
-    worker.join()
-    assert clock.selects - before < 20
+    await _assert_a_thread_wake_blocks(virtual=True, pending_timer=False)
 
 
 @pytest.mark.timeout(5)
@@ -129,22 +137,7 @@ async def test_a_non_virtual_clock_with_a_timer_pending_blocks_instead_of_spinni
     A raw thread wakes the loop after a short pause. executor_pending stays 0, so
     only the not-virtual clause should stop a busy-spin over the remaining timer.
     """
-    clock = virtual_clock()
-    loop = asyncio.get_running_loop()
-    done: asyncio.Future[str] = loop.create_future()
-
-    def _finish_later() -> None:
-        _host_pause()
-        loop.call_soon_threadsafe(done.set_result, "done")
-
-    clock.virtual = False
-    loop.call_later(10.0, lambda: None)
-    worker = threading.Thread(target=_finish_later)
-    before = clock.selects
-    worker.start()
-    assert await done == "done"
-    worker.join()
-    assert clock.selects - before < 20
+    await _assert_a_thread_wake_blocks(virtual=False, pending_timer=True)
 
 
 @pytest.mark.timeout(5)
@@ -162,3 +155,17 @@ async def test_loop_time_uses_real_time_when_the_clock_is_not_virtual() -> None:
     clock = virtual_clock()
     clock.virtual = False
     await asyncio.sleep(0.05)
+
+
+@pytest.mark.timeout(5)
+def test_shutdown_turns_virtual_off_before_joining_the_executor() -> None:
+    """3.11 has no shutdown timeout, so the 300 s join warning cannot catch a missed flag."""
+    holder: list[VirtualClock] = []
+
+    @virtual_time
+    async def _scenario() -> None:
+        holder.append(virtual_clock())
+        await asyncio.to_thread(lambda: None)
+
+    _scenario()
+    assert holder[0].virtual is False
