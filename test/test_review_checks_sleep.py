@@ -19,6 +19,7 @@ TODAY = dt.date(2026, 11, 24)
 
 
 sleepcheck = load("sleepcheck")
+Site = sleepcheck.Site
 
 TEST_SOURCE = """
 import asyncio
@@ -62,16 +63,16 @@ async def test_stored(client):
 
 def test_counts_yields_loops_sleeps_and_clock_reads_in_tests() -> None:
     found = sleepcheck.sites(TEST_SOURCE, False, TODAY)
-    lines = [line for line, _ in found]
+    lines = [site.line for site in found]
     assert lines == [8, 9, 11, 13, 14, 15, 16, 17, 22, 23, 26, 28, 30, 31, 31, 32, 34, 35, 37]
-    texts = dict(found)
+    texts = {site.line: site.text for site in found}
     assert texts[26] == "time.monotonic() reads the wall clock; use a fake clock"
     assert texts[30] == "loop.time() reads the wall clock; use a fake clock"
     assert texts[32] == "while loop awaiting asyncio.sleep; wait on a gate"
 
 
 def test_src_counts_only_the_yield_seam() -> None:
-    assert [line for line, _ in sleepcheck.sites(TEST_SOURCE, True, TODAY)] == [
+    assert [site.line for site in sleepcheck.sites(TEST_SOURCE, True, TODAY)] == [
         8,
         9,
         22,
@@ -82,7 +83,9 @@ def test_src_counts_only_the_yield_seam() -> None:
 
 
 def test_src_yield_has_no_ceiling() -> None:
-    found = {"src/elke27_lib/client.py": [(9, "asyncio.sleep(0) yield; wait on a gate instead")]}
+    found = {
+        "src/elke27_lib/client.py": [Site(9, "asyncio.sleep(0) yield; wait on a gate instead")]
+    }
     assert sleepcheck.findings(found, {"src/elke27_lib/client.py": 1}) == [
         "src/elke27_lib/client.py:9 ELK204 asyncio.sleep(0) yield; wait on a gate instead"
         " (1 sites, ceiling 0)"
@@ -90,7 +93,7 @@ def test_src_yield_has_no_ceiling() -> None:
 
 
 def test_findings_fail_above_and_below_the_ceiling() -> None:
-    found = {"test/a.py": [(3, "time.sleep(); wait on a gate or drive the clock")]}
+    found = {"test/a.py": [Site(3, "time.sleep(); wait on a gate or drive the clock")]}
     assert sleepcheck.findings(found, {"test/a.py": 1}) == []
     assert sleepcheck.findings(found, {"test/a.py": 2}) == [
         "test/a.py:1 ELK204 count fell to 1; lower SLEEP_CEILING from 2"

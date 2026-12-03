@@ -42,6 +42,7 @@ import ast
 import datetime as dt
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import allow
@@ -191,8 +192,17 @@ def _is_range_loop(node: ast.AST) -> bool:
     )
 
 
-def sites(source: str, in_src: bool, today: dt.date) -> list[tuple[int, str]]:
-    """``(line, description)`` for each counted site in one file."""
+@dataclass(frozen=True)
+class Site:
+    """One counted site: its line, description and why its exception marker was rejected."""
+
+    line: int
+    text: str
+    rejection: str | None = None
+
+
+def sites(source: str, in_src: bool, today: dt.date) -> list[Site]:
+    """Each counted site in one file."""
     tree = ast.parse(source)
     aliases = _aliases(tree)
     markers = allow.line_markers(source.splitlines(), today)
@@ -217,17 +227,17 @@ def sites(source: str, in_src: bool, today: dt.date) -> list[tuple[int, str]]:
             found.append((node.lineno, f"{kind} loop awaiting asyncio.sleep; wait on a gate"))
         elif isinstance(node, ast.Call) and (name in CLOCKS or name == "loop.time"):
             found.append((node.lineno, f"{name}() reads the wall clock; use a fake clock"))
-    kept: list[tuple[int, str]] = []
+    kept: list[Site] = []
     for line, text in sorted(found):
         skip, problem = allow.verdict(markers, line, CODE)
         if not skip:
-            kept.append((line, f"{text}{REJECTED}{problem})" if problem else text))
+            kept.append(Site(line, text, problem))
     return kept
 
 
-def scan(root: Path, today: dt.date) -> dict[str, list[tuple[int, str]]]:
+def scan(root: Path, today: dt.date) -> dict[str, list[Site]]:
     """Counted sites by repo-relative path."""
-    found: dict[str, list[tuple[int, str]]] = {}
+    found: dict[str, list[Site]] = {}
     for base in ("src", "test"):
         for path in sorted((root / base).rglob("*.py")):
             rel = path.relative_to(root).as_posix()
@@ -239,7 +249,13 @@ def scan(root: Path, today: dt.date) -> dict[str, list[tuple[int, str]]]:
     return found
 
 
-def findings(found: dict[str, list[tuple[int, str]]], ceiling: dict[str, int]) -> list[str]:
+def _render(site: Site) -> str:
+    if site.rejection:
+        return f"{site.text}{REJECTED}{site.rejection})"
+    return site.text
+
+
+def findings(found: dict[str, list[Site]], ceiling: dict[str, int]) -> list[str]:
     """Rendered findings for every file whose count differs from its ceiling.
 
     A site whose exception marker was rejected is reported whatever the count.
@@ -250,11 +266,11 @@ def findings(found: dict[str, list[tuple[int, str]]], ceiling: dict[str, int]) -
         limit = 0 if rel.startswith("src/") else ceiling.get(rel, 0)
         if len(hits) > limit:
             out += [
-                f"{rel}:{line} {CODE} {text} ({len(hits)} sites, ceiling {limit})"
-                for line, text in hits
+                f"{rel}:{site.line} {CODE} {_render(site)} ({len(hits)} sites, ceiling {limit})"
+                for site in hits
             ]
             continue
-        out += [f"{rel}:{line} {CODE} {text}" for line, text in hits if REJECTED in text]
+        out += [f"{rel}:{site.line} {CODE} {_render(site)}" for site in hits if site.rejection]
         if len(hits) < limit:
             out.append(
                 f"{rel}:1 {CODE} count fell to {len(hits)}; lower SLEEP_CEILING from {limit}"
@@ -262,8 +278,8 @@ def findings(found: dict[str, list[tuple[int, str]]], ceiling: dict[str, int]) -
     return out
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run the check; see the module docstring."""
+def main(argv: Sequence[str] | None, *, today: dt.date) -> int:
+    """Run the check as of ``today``; see the module docstring."""
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--counts", action="store_true", help="print current counts and exit")
@@ -271,7 +287,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--baseline", type=Path, help="use the counts of this tree as the ceiling instead"
     )
     args = parser.parse_args(argv)
-    today = dt.date.today()
     found = scan(args.root.resolve(), today)
     if args.counts:
         for rel, hits in sorted(found.items()):
@@ -288,4 +303,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(None, today=dt.date.today()))
