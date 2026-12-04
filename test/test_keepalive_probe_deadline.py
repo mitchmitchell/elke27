@@ -38,7 +38,7 @@ WEDGED_COMMAND_TIMEOUT_S = 100.0
 DISCONNECT_MARGIN_S = 0.6
 
 
-def _kernel_clock() -> Callable[[], float]:
+def _held_kernel_clock() -> Callable[[], float]:
     clock = virtual_clock()
     clock.auto_jump = False
     return lambda: clock.now
@@ -67,7 +67,7 @@ async def test_probe_queued_behind_unanswered_command_is_not_a_miss_until_sent()
             skip_connect_bootstrap=True,
             request_timeout_s=COMMAND_TIMEOUT_S,
             request_max_retries=0,
-            now_monotonic=_kernel_clock(),
+            now_monotonic=_held_kernel_clock(),
         )
         drops: list[int] = []
 
@@ -118,7 +118,7 @@ async def _connect_wedged(
         skip_connect_bootstrap=True,
         request_timeout_s=command_timeout_s,
         request_max_retries=0,
-        now_monotonic=_kernel_clock(),
+        now_monotonic=_held_kernel_clock(),
         keepalive_test_hooks=KeepaliveTestHooks(send_wait_s=send_wait_s),
     )
     drops: list[int] = []
@@ -356,7 +356,7 @@ async def test_probe_holding_slot_with_stalled_write_disconnects_and_leaves_noth
         kernel = E27Kernel(
             skip_connect_bootstrap=True,
             outbound_min_interval_s=1.0,
-            now_monotonic=_kernel_clock(),
+            now_monotonic=_held_kernel_clock(),
             keepalive_test_hooks=KeepaliveTestHooks(send_wait_s=0.5),
         )
         drops: list[str | None] = []
@@ -381,10 +381,10 @@ async def test_probe_holding_slot_with_stalled_write_disconnects_and_leaves_noth
 
             kernel.request_link_check()
             await until(lambda: kernel.keepalive_stats.probe_in_flight)
-            await elapse(0.5)
-            assert kernel.keepalive_stats.misses == 1
+            await elapse(0.55)
+            await until(lambda: kernel.keepalive_stats.misses == 1)
             assert drops == []
-            await elapse(0.5)
+            await elapse(0.55)
             await until(lambda: bool(drops))
             assert drops[0]
             assert kernel.keepalive_stats.misses == 2

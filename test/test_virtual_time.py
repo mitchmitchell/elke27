@@ -178,8 +178,18 @@ async def test_a_held_clock_does_not_jump_a_timer_until_elapse() -> None:
     clock = virtual_clock()
     clock.auto_jump = False
     fired = asyncio.Event()
-    asyncio.get_running_loop().call_later(1.0, fired.set)
-    await asyncio.to_thread(threading.Event().wait, HOST_PAUSE_S)
+    loop = asyncio.get_running_loop()
+    woke: asyncio.Future[None] = loop.create_future()
+    loop.call_later(1.0, fired.set)
+
+    def _wake_later() -> None:
+        _host_pause()
+        loop.call_soon_threadsafe(woke.set_result, None)
+
+    worker = threading.Thread(target=_wake_later)
+    worker.start()
+    await woke
+    worker.join()
     assert not fired.is_set()
     assert clock.now == START_S
     await elapse(1.0)
