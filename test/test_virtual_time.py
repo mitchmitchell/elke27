@@ -4,7 +4,7 @@ import threading
 import pytest
 
 from test.helpers.gates import wait_event
-from test.helpers.virtual_time import START_S, VirtualClock, virtual_clock, virtual_time
+from test.helpers.virtual_time import START_S, VirtualClock, elapse, virtual_clock, virtual_time
 
 HOST_PAUSE_S = 0.3
 
@@ -169,3 +169,19 @@ def test_shutdown_turns_virtual_off_before_joining_the_executor() -> None:
 
     _scenario()
     assert holder[0].virtual is False
+
+
+@pytest.mark.timeout(5)
+@virtual_time
+async def test_a_held_clock_does_not_jump_a_timer_until_elapse() -> None:
+    """With auto_jump off, a pending timer stays until the test elapses, even if a thread wakes the loop."""
+    clock = virtual_clock()
+    clock.auto_jump = False
+    fired = asyncio.Event()
+    asyncio.get_running_loop().call_later(1.0, fired.set)
+    await asyncio.to_thread(threading.Event().wait, HOST_PAUSE_S)
+    assert not fired.is_set()
+    assert clock.now == START_S
+    await elapse(1.0)
+    await wait_event(fired, "held timer")
+    assert clock.now == pytest.approx(START_S + 1.0)
