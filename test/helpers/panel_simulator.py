@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import select
 import socket
 import threading
 import time
@@ -23,7 +24,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from elke27_lib.framing_loop import DeframeState, deframe_feed, frame_build
-from elke27_lib.linking_thread import E27Identity, E27LinkKeys
+from elke27_lib.linking_thread import E27Identity, E27LinkKeys, derive_pass_tempkey_with_cnonce
 from elke27_lib.presentation_loop import (
     API_LINK_IV,
     decrypt_schema0_envelope,
@@ -40,6 +41,9 @@ LINK_KEYS = E27LinkKeys(
 )
 IDENTITY = E27Identity(mn="0222", sn="001122334455", fwver="1.0", hwver="1.0", osver="1.0")
 SESSION_ID = 4242
+LINK_API_ACCESS_CODE = "1111"
+LINK_API_PASSPHRASE = "dummy-pass"
+LINK_API_NONCE = "simnonce"
 
 
 def _encrypt_with_link_key(plaintext: bytes) -> str:
@@ -52,8 +56,9 @@ def _encrypt_with_link_key(plaintext: bytes) -> str:
 class PanelSimulator:
     """One-connection loopback panel. Use as a context manager."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, link_api_mode: str | None = None) -> None:
         self.host = "127.0.0.1"
+        self._link_api_mode = link_api_mode
         self.drop_probe_replies = 0
         self.probe_reply_delay_s = 0.0
         self.unsolicited_after_probe_s: float | None = None
@@ -146,10 +151,55 @@ class PanelSimulator:
                 return
             conn.settimeout(0.1)
             self._conn = conn
-            if self._hello(conn):
+            if self._link_api_mode is not None:
+                self._serve_api_link(conn)
+            elif self._hello(conn):
                 self._pump(conn)
             self._conn = None
             conn.close()
+
+    def _serve_api_link(self, conn: socket.socket) -> None:
+        hello = json.dumps(
+            {"ELKWC2017": "Hello", "nonce": LINK_API_NONCE},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        conn.sendall(hello)
+        if self._link_api_mode == "silent":
+            while not self._stop.is_set():
+                readable, _, _ = select.select([conn], [], [], 0.5)
+                if readable and not conn.recv(4096):
+                    return
+            return
+        if self._link_api_mode != "valid":
+            return
+        payload = conn.recv(65536)
+        req = json.loads(payload.decode("utf-8"))
+        api = req["api_link"]
+        pass8, tempkey = derive_pass_tempkey_with_cnonce(
+            access_code=LINK_API_ACCESS_CODE,
+            passphrase=LINK_API_PASSPHRASE,
+            nonce=LINK_API_NONCE,
+            cnonce=str(api["cnonce"]),
+            mn=str(api["mn"]),
+            sn=str(api["sn"]),
+        )
+        if str(api["pass"]) != pass8:
+            return
+        body = json.dumps(
+            {
+                "api_link": {
+                    "enc": LINK_KEYS.linkkey_hex,
+                    "hmac": LINK_KEYS.linkhmac_hex,
+                    "error_code": 0,
+                }
+            }
+        )
+        proto, ciphertext = encrypt_schema0_envelope(
+            payload=body.encode("utf-8"),
+            session_key=swap_endianness(bytes.fromhex(tempkey)),
+            head=0x00,
+        )
+        conn.sendall(frame_build(protocol_byte=proto, data_frame=ciphertext))
 
     def _hello(self, conn: socket.socket) -> bool:
         buf = b""

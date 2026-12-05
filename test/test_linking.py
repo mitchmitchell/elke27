@@ -190,9 +190,8 @@ def _fake_deframe_result(frame: bytes):
     return types.SimpleNamespace(ok=True, frame_no_crc=frame)
 
 
-def test_perform_api_link_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_perform_api_link_timeout() -> None:
     sock = _FakeSocket([])
-    del monkeypatch
     expired = LinkDeadline(expiry=0.0, total_timeout_s=1.0, _monotonic=lambda: 1.0)
     with pytest.raises(E27LinkTimeout):
         linking.perform_api_link(

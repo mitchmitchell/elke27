@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import errno
-import select
 import socket
 import threading
 import warnings
@@ -30,7 +30,17 @@ from elke27_lib.kernel_loop import E27Kernel, KernelError
 from elke27_lib.link_deadline import DEFAULT_LINK_TOTAL_TIMEOUT_S, LinkDeadline
 from elke27_lib.linking_thread import E27Identity, E27LinkKeys
 from test.helpers.gates import wait_thread_event
-from test.helpers.panel_simulator import IDENTITY as SIM_IDENTITY
+from test.helpers.panel_simulator import (
+    IDENTITY as SIM_IDENTITY,
+)
+from test.helpers.panel_simulator import (
+    LINK_API_ACCESS_CODE,
+    LINK_API_PASSPHRASE,
+    LINK_KEYS,
+    PanelSimulator,
+)
+
+HELLO = b'{"ELKWC2017":"x","nonce":"n"}'
 
 
 @dataclass
@@ -574,13 +584,19 @@ async def test_async_link_cancel_during_connect(monkeypatch: pytest.MonkeyPatch)
         stall_after_worker_wait=stall,
     )
 
+    select_calls = 0
+
     def _select(
         _r: list[object], _w: list[object], _x: list[object], timeout: float
     ) -> tuple[list[object], list[object], list[object]]:
+        nonlocal select_calls
+        select_calls += 1
         if not worker_wait.is_set():
             worker_wait.set()
             stall.wait(5.0)
         clock.advance(timeout)
+        if select_calls > 1:
+            return [], [], []
         return [], [sock], []
 
     monkeypatch.setattr(linking.select, "select", _select)
@@ -601,6 +617,7 @@ async def test_async_link_cancel_during_connect(monkeypatch: pytest.MonkeyPatch)
     stall.set()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert select_calls <= 2
 
 
 @pytest.mark.asyncio
@@ -669,18 +686,64 @@ async def test_result_link_passes_total_timeout(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.asyncio
 async def test_result_link_default_total_is_15(monkeypatch: pytest.MonkeyPatch) -> None:
     client = Elke27Client()
+    seen: list[float] = []
 
-    async def _silent(
-        _self: object, _panel: object, _identity: object, _creds: object, **_kwargs: object
+    async def _fake_link(
+        _self: E27Kernel, _panel: object, _identity: object, _creds: object, **kwargs: object
     ) -> E27LinkKeys:
+        deadline = kwargs["deadline"]
+        assert isinstance(deadline, LinkDeadline)
+        seen.append(deadline.total_timeout_s)
         raise KernelError("wrap") from E27LinkTimeout(
-            phase="api_link", total_timeout_s=DEFAULT_LINK_TOTAL_TIMEOUT_S, api_link_sent=True
+            phase="api_link",
+            total_timeout_s=deadline.total_timeout_s,
+            api_link_sent=True,
         )
 
-    monkeypatch.setattr(E27Kernel, "link", _silent)
+    monkeypatch.setattr(E27Kernel, "link", _fake_link)
     result = await client.link({}, _identity(), object())
+    assert seen == [DEFAULT_LINK_TOTAL_TIMEOUT_S]
     assert result.ok is False
     assert isinstance(result.error, E27LinkTimeout)
+
+
+@pytest.mark.asyncio
+async def test_result_link_shim_warns_conflict_and_validates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    called: list[bool] = []
+
+    async def _noop(
+        _self: E27Kernel, _panel: object, _identity: object, _creds: object, **_kwargs: object
+    ) -> E27LinkKeys:
+        called.append(True)
+        return E27LinkKeys("t", "k", "h")
+
+    monkeypatch.setattr(E27Kernel, "link", _noop)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await client.link({}, _identity(), object(), timeout_s=7.0)
+        await client.link({}, _identity(), object(), timeout_s=7.0)
+    dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 2
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        conflict = await client.link(
+            {},
+            _identity(),
+            object(),
+            timeout_s=5.0,
+            total_timeout_s=5.0,
+        )
+    assert not conflict.ok
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
+
+    called.clear()
+    invalid = await client.link({}, _identity(), object(), total_timeout_s=0.0)
+    assert not invalid.ok
+    assert called == []
 
 
 @pytest.mark.asyncio
@@ -749,6 +812,59 @@ def test_send_transport_error_re_raised_before_expiry() -> None:
         )
 
 
+def test_send_timeout_with_budget_left_stays_transport_error() -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(5.0, monotonic=clock.monotonic)
+
+    class _SendTimeout(ScriptedLinkSocket):
+        def sendall(self, data: bytes) -> None:
+            del data
+            raise TimeoutError("send slow")
+
+    sock = _SendTimeout(clock=clock)
+    with pytest.raises(linking.E27TransportError):
+        linking.perform_api_link(
+            sock=sock,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            mn_for_hash="m",
+            discovery_nonce=b"n",
+            deadline=deadline,
+        )
+
+
+def test_send_timeout_reflects_partial_nonce_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = VirtualClock()
+
+    class _Sock(ScriptedLinkSocket):
+        timeout_at_send: float | None = None
+
+        def recv(self, n: int) -> bytes:
+            chunk = super().recv(n)
+            if chunk == HELLO:
+                self.clock.advance(0.5)
+            return chunk
+
+        def sendall(self, data: bytes) -> None:
+            self.timeout_at_send = self._timeout
+            super().sendall(data)
+
+    sock = _Sock(clock=clock, recv_steps=[HELLO])
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    with pytest.raises(E27LinkTimeout) as exc:
+        linking.do_tcp_api_link(
+            "127.0.0.1",
+            1,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            deadline=LinkDeadline.from_duration(0.75, monotonic=clock.monotonic),
+        )
+    assert exc.value.phase == "api_link"
+    assert sock.timeout_at_send == pytest.approx(0.25)
+
+
 def test_api_link_timeout_messages_differ() -> None:
     sent = link_timeout_message("api_link", 2.0, api_link_sent=True)
     not_sent = link_timeout_message("api_link", 2.0, api_link_sent=False)
@@ -788,39 +904,72 @@ def test_nonce_after_partial_waits() -> None:
     assert clock.now == 2.0
 
 
-def test_do_tcp_api_link_thread_silent_respects_total() -> None:
-    stop = threading.Event()
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
-    host, port = listener.getsockname()
+@dataclass
+class _ClientSocketTracker:
+    sockets: list[socket.socket] = field(default_factory=list)
+    closed: list[bool] = field(default_factory=list)
 
-    def _serve() -> None:
-        conn, _addr = listener.accept()
-        conn.sendall(b'{"ELKWC2017":"Hello","nonce":"simnonce"}')
-        while not stop.is_set():
-            readable, _, _ = select.select([conn], [], [], 0.5)
-            if readable:
-                conn.recv(4096)
 
-    worker = threading.Thread(target=_serve, name="link-silent-srv", daemon=True)
-    worker.start()
-    try:
-        with pytest.raises(E27LinkTimeout) as exc:
-            linking.do_tcp_api_link(
-                host,
-                port,
+def _track_client_sockets(monkeypatch: pytest.MonkeyPatch) -> _ClientSocketTracker:
+    tracker = _ClientSocketTracker()
+    base = socket.socket
+
+    class TrackedSocket(base):
+        def __init__(
+            self,
+            family: int = -1,
+            type: int = -1,
+            proto: int = 0,
+            fileno: int | None = None,
+        ) -> None:
+            super().__init__(family, type, proto, fileno)
+            tracker.sockets.append(self)
+            tracker.closed.append(False)
+            self._track_index = len(tracker.sockets) - 1
+
+        def close(self) -> None:
+            tracker.closed[self._track_index] = True
+            super().close()
+
+    monkeypatch.setattr(linking.socket, "socket", TrackedSocket)
+    return tracker
+
+
+def test_panel_simulator_silent_api_link_respects_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker = _track_client_sockets(monkeypatch)
+    total = 1.5
+    with PanelSimulator(link_api_mode="silent") as sim:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(
+                linking.do_tcp_api_link,
+                sim.host,
+                sim.port,
                 client_identity=SIM_IDENTITY,
-                access_code="1111",
-                passphrase="dummy-pass",
-                deadline=LinkDeadline.from_duration(1.5),
+                access_code=LINK_API_ACCESS_CODE,
+                passphrase=LINK_API_PASSPHRASE,
+                deadline=LinkDeadline.from_duration(total),
             )
-        assert exc.value.phase == "api_link"
-        assert exc.value.total_timeout_s == 1.5
-    finally:
-        stop.set()
-        listener.close()
-        worker.join(timeout=2.0)
+            with pytest.raises(E27LinkTimeout) as exc:
+                future.result(timeout=total + 2.0)
+    assert exc.value.phase == "api_link"
+    assert tracker.closed[0] is True
+
+
+def test_panel_simulator_valid_api_link_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = _track_client_sockets(monkeypatch)
+    with PanelSimulator(link_api_mode="valid") as sim:
+        keys = linking.do_tcp_api_link(
+            sim.host,
+            sim.port,
+            client_identity=SIM_IDENTITY,
+            access_code=LINK_API_ACCESS_CODE,
+            passphrase=LINK_API_PASSPHRASE,
+            deadline=LinkDeadline.from_duration(5.0),
+        )
+    assert keys.linkkey_hex == LINK_KEYS.linkkey_hex
+    assert tracker.closed[0] is True
 
 
 def test_default_total_15_elapsed_on_silent_api_link(monkeypatch: pytest.MonkeyPatch) -> None:

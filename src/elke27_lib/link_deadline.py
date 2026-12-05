@@ -37,24 +37,32 @@ class LinkDeadline:
             _monotonic=monotonic,
         )
 
-    def remaining(self) -> float:
-        return max(0.0, self.expiry - self._monotonic())
-
     def expired(self) -> bool:
         return self._monotonic() >= self.expiry
-
-    def slice_timeout(self) -> float:
-        return min(LINK_WAIT_SLICE_S, self.remaining())
 
     def raise_if_expired(self, phase: str, *, api_link_sent: bool = False) -> None:
         from .errors import E27LinkTimeout
 
-        if self.expired():
+        now = self._monotonic()
+        if now >= self.expiry:
             raise E27LinkTimeout(
                 phase=phase,
                 total_timeout_s=self.total_timeout_s,
                 api_link_sent=api_link_sent,
             )
+
+    def next_wait(self, phase: str, *, api_link_sent: bool = False) -> float:
+        from .errors import E27LinkTimeout
+
+        now = self._monotonic()
+        remaining = self.expiry - now
+        if remaining <= 0:
+            raise E27LinkTimeout(
+                phase=phase,
+                total_timeout_s=self.total_timeout_s,
+                api_link_sent=api_link_sent,
+            )
+        return min(LINK_WAIT_SLICE_S, remaining)
 
 
 def link_total_timeout_s_is_valid(value: float) -> bool:

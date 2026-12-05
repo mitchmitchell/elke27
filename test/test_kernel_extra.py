@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -48,9 +49,7 @@ class _FakeSocket:
         return 0
 
     def getsockopt(self, _level: int, optname: int) -> int:
-        import socket as _socket
-
-        if optname == _socket.SO_ERROR:
+        if optname == socket.SO_ERROR:
             return 0
         raise OSError("unexpected getsockopt")
 

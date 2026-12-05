@@ -116,7 +116,6 @@ from .errors import (
     PanelNotDisarmedError,
     PermissionDeniedError,
     ProtocolError,
-    link_timeout_message,
     panel_error_from_code,
 )
 from .errors import (
@@ -455,12 +454,12 @@ def _resolve_link_total_timeout_s(
     stacklevel: int,
 ) -> float:
     if timeout_s is not None and total_timeout_s is not None:
-        raise Elke27InvalidArgument("Pass only one of total_timeout_s or timeout_s to async_link.")
+        raise Elke27InvalidArgument("Pass only one of total_timeout_s or timeout_s when linking.")
     if timeout_s is not None:
         warnings.warn(
-            "async_link(timeout_s=...) applied that value separately to connect, "
+            "linking with timeout_s= applies that value separately to connect, "
             "discovery, and API_LINK; it is deprecated. Use total_timeout_s for one "
-            "overall deadline.",
+            "overall deadline. It will be removed in the next minor release (#216).",
             DeprecationWarning,
             stacklevel=stacklevel,
         )
@@ -828,10 +827,7 @@ class Elke27Client:
         for err in _iter_causes(exc):
             if isinstance(err, E27LinkTimeout):
                 raise Elke27LinkTimeoutError(
-                    str(err)
-                    or link_timeout_message(
-                        err.phase, err.total_timeout_s, api_link_sent=err.api_link_sent
-                    ),
+                    str(err),
                     phase=err.phase,
                     total_timeout_s=err.total_timeout_s,
                 ) from None
@@ -848,9 +844,10 @@ class Elke27Client:
             if isinstance(err, KernelError):
                 saw_kernel_wrapper = True
                 continue
-            if isinstance(err, (InvalidCredentials, E27AuthFailed, InvalidPinError)):
-                raise Elke27AuthError("Authentication failed for provisioning.") from None
-            if isinstance(err, E27ProvisioningTimeout):
+            if isinstance(
+                err,
+                (InvalidCredentials, E27AuthFailed, InvalidPinError, E27ProvisioningTimeout),
+            ):
                 raise Elke27AuthError("Authentication failed for provisioning.") from None
             if isinstance(err, (E27LinkInvalid, InvalidLinkKeys)):
                 raise Elke27CryptoError("Link credentials appear invalid.") from None
@@ -2334,7 +2331,7 @@ class Elke27Client:
         budget = _resolve_link_total_timeout_s(
             total_timeout_s=total_timeout_s,
             timeout_s=timeout_s,
-            stacklevel=2,
+            stacklevel=3,
         )
 
         self.set_client_identity(client_identity)
@@ -3131,7 +3128,7 @@ class Elke27Client:
             budget = _resolve_link_total_timeout_s(
                 total_timeout_s=total_timeout_s,
                 timeout_s=timeout_s,
-                stacklevel=2,
+                stacklevel=3,
             )
             keys: E27LinkKeys = await self._kernel.link(
                 panel,

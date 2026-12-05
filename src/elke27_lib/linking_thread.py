@@ -189,9 +189,7 @@ def _poll_tcp_connect(
             )
         while True:
             _abort_if_cancelled(cancel_event, phase="connect")
-            if deadline.expired():
-                deadline.raise_if_expired("connect")
-            slice_s = deadline.slice_timeout()
+            slice_s = deadline.next_wait("connect")
             _readable, writable, exceptlist = select.select([], [sock], [sock], slice_s)
             del _readable
             _abort_if_cancelled(cancel_event, phase="connect")
@@ -225,9 +223,7 @@ def wait_for_discovery_nonce(
 
     while True:
         _abort_if_cancelled(cancel_event, phase="discovery")
-        if deadline.expired():
-            deadline.raise_if_expired("discovery")
-        sock.settimeout(deadline.slice_timeout())
+        sock.settimeout(deadline.next_wait("discovery"))
         try:
             chunk = sock.recv(4096)
         except TimeoutError:
@@ -416,10 +412,8 @@ def perform_api_link(
     req = build_api_link_request(
         seq=seq, client_identity=client_identity, pass_hex8=pass8, cnonce_hex=cnonce
     )
-    if deadline.expired():
-        deadline.raise_if_expired("api_link", api_link_sent=False)
     _abort_if_cancelled(cancel_event, phase="api_link")
-    sock.settimeout(deadline.slice_timeout())
+    sock.settimeout(deadline.next_wait("api_link", api_link_sent=False))
     try:
         send_unframed_json(sock, req)
     except E27TransportError as e:
@@ -432,9 +426,7 @@ def perform_api_link(
 
     while True:
         _abort_if_cancelled(cancel_event, phase="api_link")
-        if deadline.expired():
-            deadline.raise_if_expired("api_link", api_link_sent=True)
-        sock.settimeout(deadline.slice_timeout())
+        sock.settimeout(deadline.next_wait("api_link", api_link_sent=True))
         try:
             chunk = sock.recv(4096)
         except TimeoutError:
