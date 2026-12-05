@@ -40,6 +40,9 @@ class LinkDeadline:
     def expired(self) -> bool:
         return self._monotonic() >= self.expiry
 
+    def remaining_s(self) -> float:
+        return max(0.0, self.expiry - self._monotonic())
+
     def raise_if_expired(self, phase: str, *, api_link_sent: bool = False) -> None:
         from .errors import E27LinkTimeout
 

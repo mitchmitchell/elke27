@@ -65,6 +65,7 @@ from .errors import (
     E27HelloLinkRequired,
     E27HelloNoSession,
     E27HelloRejected,
+    E27LinkTimeout,
     E27Timeout,
 )
 from .events import (
@@ -656,20 +657,32 @@ class E27Kernel:
             raise KernelError("link(): credentials.passphrase (string) is required.")
 
         cancel_event = threading.Event()
+        budget = deadline.remaining_s()
+        if budget <= 0.0:
+            deadline.raise_if_expired("connect", api_link_sent=False)
         try:
-            link_keys = await asyncio.to_thread(
-                linking.do_tcp_api_link,
-                host,
-                port,
-                client_identity=client_identity,
-                access_code=access_code,
-                passphrase=passphrase,
-                deadline=deadline,
-                cancel_event=cancel_event,
+            link_keys = await asyncio.wait_for(
+                asyncio.to_thread(
+                    linking.do_tcp_api_link,
+                    host,
+                    port,
+                    client_identity=client_identity,
+                    access_code=access_code,
+                    passphrase=passphrase,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                ),
+                timeout=budget,
             )
         except asyncio.CancelledError:
             cancel_event.set()
             raise
+        except TimeoutError:
+            cancel_event.set()
+            raise E27LinkTimeout(
+                phase="connect",
+                total_timeout_s=deadline.total_timeout_s,
+            ) from None
         except (E27Error, OSError, RuntimeError, ValueError) as e:
             raise KernelError(f"Linking failed for {host}:{port}: {e}") from e
 

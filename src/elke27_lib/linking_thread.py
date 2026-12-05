@@ -416,8 +416,8 @@ def perform_api_link(
     sock.settimeout(deadline.next_wait("api_link", api_link_sent=False))
     try:
         send_unframed_json(sock, req)
-    except E27TransportError as e:
-        if deadline.expired() and isinstance(e.__cause__, TimeoutError):
+    except E27TransportError:
+        if deadline.expired():
             deadline.raise_if_expired("api_link", api_link_sent=False)
         raise
 

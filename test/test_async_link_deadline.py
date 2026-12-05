@@ -1055,3 +1055,135 @@ def test_send_timeout_after_expiry_maps_link_timeout() -> None:
         )
     assert exc.value.phase == "api_link"
     assert all(0 < t <= 1.0 for t in sock.timeouts)
+
+
+@pytest.mark.asyncio
+async def test_kernel_link_raises_when_deadline_already_expired() -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(1.0, monotonic=clock.monotonic)
+    clock.advance(5.0)
+
+    class _Creds:
+        access_code = "1"
+        passphrase = "2"
+
+    kernel = E27Kernel()
+    with pytest.raises(E27LinkTimeout):
+        await kernel.link(
+            {"host": "127.0.0.1", "port": 1},
+            _identity(),
+            _Creds(),
+            deadline=deadline,
+        )
+
+
+@pytest.mark.asyncio
+async def test_async_link_honors_deadline_when_executor_saturated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def block_link(_host: object, _port: object, **kwargs: object) -> E27LinkKeys:
+        deadline = kwargs["deadline"]
+        assert isinstance(deadline, LinkDeadline)
+        cancel = kwargs.get("cancel_event")
+        if isinstance(cancel, threading.Event):
+            cancel.wait(2.0)
+        raise E27LinkTimeout(
+            phase="connect",
+            total_timeout_s=deadline.total_timeout_s,
+        )
+
+    monkeypatch.setattr(linking, "do_tcp_api_link", block_link)
+    hold = threading.Event()
+    blocker_started = threading.Event()
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="e27-link-deadline"
+    )
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(executor)
+
+    def occupy() -> None:
+        blocker_started.set()
+        hold.wait(60.0)
+
+    executor.submit(occupy)
+    await asyncio.to_thread(blocker_started.wait, 2.0)
+    client = Elke27Client()
+    try:
+        with pytest.raises(Elke27LinkTimeoutError) as exc:
+            await client.async_link(
+                "127.0.0.1",
+                9,
+                access_code="1",
+                passphrase="2",
+                client_identity={"mn": "222", "sn": "00000001"},
+                total_timeout_s=0.25,
+            )
+        assert exc.value.phase == "connect"
+        assert exc.value.total_timeout_s == pytest.approx(0.25)
+    finally:
+        hold.set()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.asyncio
+async def test_async_link_send_timeout_after_expiry_is_link_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock()
+    deadline_holder: list[LinkDeadline] = []
+
+    class _StallSend(ScriptedLinkSocket):
+        def sendall(self, data: bytes) -> None:
+            del data
+            self.clock.advance(2.0)
+            raise TimeoutError("send timed out")
+
+    def patched_do_tcp(
+        _host: object,
+        _port: object,
+        *,
+        client_identity: E27Identity,
+        access_code: str,
+        passphrase: str,
+        deadline: LinkDeadline,
+        **_: object,
+    ) -> E27LinkKeys:
+        sock = _StallSend(clock=clock, recv_steps=[])
+        return linking.perform_api_link(
+            sock=sock,
+            client_identity=client_identity,
+            access_code=access_code,
+            passphrase=passphrase,
+            mn_for_hash=client_identity.mn,
+            discovery_nonce=b"n",
+            deadline=deadline,
+        )
+
+    monkeypatch.setattr(linking, "do_tcp_api_link", patched_do_tcp)
+    real_from_duration = LinkDeadline.from_duration
+
+    def patched_from_duration(
+        total_timeout_s: float,
+        *,
+        monotonic: Any | None = None,
+    ) -> LinkDeadline:
+        if monotonic is None:
+            monotonic = clock.monotonic
+        built = real_from_duration(total_timeout_s, monotonic=monotonic)
+        deadline_holder.clear()
+        deadline_holder.append(built)
+        return built
+
+    monkeypatch.setattr(LinkDeadline, "from_duration", patched_from_duration)
+    client = Elke27Client()
+    with pytest.raises(Elke27LinkTimeoutError) as exc:
+        await client.async_link(
+            "127.0.0.1",
+            1,
+            access_code="a",
+            passphrase="b",
+            client_identity={"mn": "m", "sn": "s"},
+            total_timeout_s=1.0,
+        )
+    assert exc.value.phase == "api_link"
+    assert len(deadline_holder) == 1
