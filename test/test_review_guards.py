@@ -649,7 +649,6 @@ DOCSTRING_CLAIMS: dict[str, tuple[str, ...] | str] = {
     ),
     "src/elke27_lib/dispatcher_loop.py::PendingRequest": "n/a: layering note (retry policy lives above)",
     "src/elke27_lib/errors.py::Elke27LinkSlotsFullError": "n/a: advice to the user",
-    "src/elke27_lib/linking_thread.py::perform_api_link": "n/a: advice to callers",
     "src/elke27_lib/session_thread.py::Session.reconnect": "n/a: layering note (retry policy lives above)",
 }
 

@@ -12,6 +12,7 @@ from elke27_lib import Elke27Client, Elke27LinkSlotsFullError
 from elke27_lib import linking_thread as linking
 from elke27_lib.errors import E27LinkSlotsFull, E27ProtocolError
 from elke27_lib.kernel_loop import E27Kernel, KernelError
+from elke27_lib.link_deadline import LinkDeadline
 
 
 class _Sock:
@@ -49,7 +50,7 @@ def _link_with_reply(monkeypatch: pytest.MonkeyPatch, reply: bytes) -> linking.E
         passphrase="b",
         mn_for_hash="m",
         discovery_nonce=b"nonce",
-        timeout_s=1.0,
+        deadline=LinkDeadline.from_duration(1.0, monotonic=lambda: 0.0),
     )
 
 

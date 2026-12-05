@@ -7,7 +7,13 @@ import types
 import pytest
 
 from elke27_lib import linking_thread as linking
-from elke27_lib.errors import E27ProtocolError, E27ProvisioningTimeout, E27TransportError
+from elke27_lib.errors import (
+    E27LinkTimeout,
+    E27ProtocolError,
+    E27ProvisioningTimeout,
+    E27TransportError,
+)
+from elke27_lib.link_deadline import LinkDeadline
 
 
 class _FakeSocket:
@@ -34,6 +40,10 @@ class _FakeSocket:
 
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
+
+
+def _steady_deadline(total: float) -> LinkDeadline:
+    return LinkDeadline.from_duration(total, monotonic=lambda: 0.0)
 
 
 def _monotonic_gen(values: list[float]):
@@ -93,28 +103,31 @@ def test_recv_cleartext_json_objects_empty() -> None:
 def test_wait_for_discovery_nonce(monkeypatch: pytest.MonkeyPatch) -> None:
     hello = b'{"ELKWC2017":"Hello","nonce":"abc"}{"LOCAL":"now"}'
     sock = _FakeSocket([b"nope", hello])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.1, 0.2, 0.3]))
-    assert linking.wait_for_discovery_nonce(sock, timeout_s=1.0) == "abc"
+    mono = _monotonic_gen([0.0, 0.1, 0.2, 0.3])
+    deadline = LinkDeadline.from_duration(1.0, monotonic=mono)
+    assert linking.wait_for_discovery_nonce(sock, deadline=deadline) == "abc"
 
 
 def test_wait_for_discovery_nonce_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([TimeoutError(), TimeoutError()])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 2.0, 3.0]))
-    with pytest.raises(E27ProvisioningTimeout):
-        linking.wait_for_discovery_nonce(sock, timeout_s=1.0)
+    mono = _monotonic_gen([0.0, 2.0, 3.0])
+    deadline = LinkDeadline.from_duration(1.0, monotonic=mono)
+    with pytest.raises(E27LinkTimeout):
+        linking.wait_for_discovery_nonce(sock, deadline=deadline)
 
 
 def test_wait_for_discovery_nonce_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([TimeoutError(), OSError("boom")])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.1, 0.2]))
+    mono = _monotonic_gen([0.0, 0.1, 0.2])
+    deadline = LinkDeadline.from_duration(1.0, monotonic=mono)
     with pytest.raises(E27TransportError):
-        linking.wait_for_discovery_nonce(sock, timeout_s=1.0)
+        linking.wait_for_discovery_nonce(sock, deadline=deadline)
 
 
 def test_wait_for_discovery_nonce_socket_closed() -> None:
     sock = _FakeSocket([b""])
     with pytest.raises(E27TransportError):
-        linking.wait_for_discovery_nonce(sock, timeout_s=1.0)
+        linking.wait_for_discovery_nonce(sock, deadline=_steady_deadline(1.0))
 
 
 def test_parse_discovery_hello_and_local() -> None:
@@ -179,8 +192,9 @@ def _fake_deframe_result(frame: bytes):
 
 def test_perform_api_link_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.0, 1.0]))
-    with pytest.raises(E27ProvisioningTimeout):
+    del monkeypatch
+    expired = LinkDeadline(expiry=0.0, total_timeout_s=1.0, _monotonic=lambda: 1.0)
+    with pytest.raises(E27LinkTimeout):
         linking.perform_api_link(
             sock=sock,
             client_identity=linking.E27Identity(mn="m", sn="s", fwver="f", hwver="h", osver="o"),
@@ -188,14 +202,15 @@ def test_perform_api_link_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=0.0,
+            deadline=expired,
         )
 
 
 def test_perform_api_link_timeout_default(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([TimeoutError(), TimeoutError()])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.0, 6.0]))
-    with pytest.raises(E27ProvisioningTimeout):
+    mono = _monotonic_gen([0.0, 0.0, 6.0])
+    deadline = LinkDeadline.from_duration(5.0, monotonic=mono)
+    with pytest.raises(E27LinkTimeout):
         linking.perform_api_link(
             sock=sock,
             client_identity=linking.E27Identity(mn="m", sn="s", fwver="f", hwver="h", osver="o"),
@@ -203,7 +218,7 @@ def test_perform_api_link_timeout_default(monkeypatch: pytest.MonkeyPatch) -> No
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=None,
+            deadline=deadline,
         )
 
 
@@ -218,7 +233,7 @@ def test_perform_api_link_short_frame(monkeypatch: pytest.MonkeyPatch) -> None:
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -235,7 +250,7 @@ def test_perform_api_link_empty_ciphertext(monkeypatch: pytest.MonkeyPatch) -> N
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -253,7 +268,7 @@ def test_perform_api_link_decode_errors(monkeypatch: pytest.MonkeyPatch) -> None
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -271,7 +286,7 @@ def test_perform_api_link_no_api_link(monkeypatch: pytest.MonkeyPatch) -> None:
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -289,7 +304,7 @@ def test_perform_api_link_success(monkeypatch: pytest.MonkeyPatch) -> None:
         passphrase="b",
         mn_for_hash="m",
         discovery_nonce=b"nonce",
-        timeout_s=1.0,
+        deadline=_steady_deadline(1.0),
     )
     assert keys.linkkey_hex == "aa"
     assert keys.linkhmac_hex == "bb"
@@ -297,7 +312,6 @@ def test_perform_api_link_success(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_perform_api_link_socket_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([TimeoutError(), OSError("boom")])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.1, 0.2]))
     with pytest.raises(E27TransportError):
         linking.perform_api_link(
             sock=sock,
@@ -306,13 +320,12 @@ def test_perform_api_link_socket_errors(monkeypatch: pytest.MonkeyPatch) -> None
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
 def test_perform_api_link_socket_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     sock = _FakeSocket([b""])
-    monkeypatch.setattr(linking.time, "monotonic", _monotonic_gen([0.0, 0.1]))
     with pytest.raises(E27TransportError):
         linking.perform_api_link(
             sock=sock,
@@ -321,7 +334,7 @@ def test_perform_api_link_socket_closed(monkeypatch: pytest.MonkeyPatch) -> None
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -340,7 +353,7 @@ def test_perform_api_link_no_json_objects(monkeypatch: pytest.MonkeyPatch) -> No
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"nonce",
-            timeout_s=1.0,
+            deadline=_steady_deadline(1.0),
         )
 
 
@@ -383,7 +396,7 @@ def test_api_link_nonzero_ack_does_not_log_keys(
         passphrase="dummy-pass",
         mn_for_hash="1",
         discovery_nonce=b"N",
-        timeout_s=1,
+        deadline=_steady_deadline(1.0),
     )
 
     assert keys.linkkey_hex == dummy_key

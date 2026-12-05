@@ -26,6 +26,7 @@ import time
 import types
 import types as types_mod
 import typing
+import warnings
 from collections.abc import (
     AsyncIterator,
     Callable,
@@ -79,6 +80,7 @@ from .errors import (
     E27HelloRejected,
     E27LinkInvalid,
     E27LinkSlotsFull,
+    E27LinkTimeout,
     E27MissingContext,
     E27NotReady,
     E27PanelErrorResponse,
@@ -96,6 +98,7 @@ from .errors import (
     Elke27InvalidArgument,
     Elke27LinkRequiredError,
     Elke27LinkSlotsFullError,
+    Elke27LinkTimeoutError,
     Elke27NightArmFirmwareTooOldError,
     Elke27PanelApplicationFirmwareUnknownError,
     Elke27PanelError,
@@ -113,6 +116,7 @@ from .errors import (
     PanelNotDisarmedError,
     PermissionDeniedError,
     ProtocolError,
+    link_timeout_message,
     panel_error_from_code,
 )
 from .errors import (
@@ -175,6 +179,11 @@ from .kernel_loop import (
     KernelInvalidPanelError,
     KernelMissingContextError,
     KernelNotLinkedError,
+)
+from .link_deadline import (
+    DEFAULT_LINK_TOTAL_TIMEOUT_S,
+    LinkDeadline,
+    link_total_timeout_s_is_valid,
 )
 from .linking_thread import E27Identity, E27LinkKeys
 from .loop_bridge_thread import LoopHopClosed, LoopHopTimeout, run_on_loop
@@ -803,9 +812,15 @@ class Elke27Client:
             if isinstance(err, KernelError):
                 saw_kernel_wrapper = True
                 continue
-            if isinstance(
-                err, (E27ProvisioningTimeout, InvalidCredentials, E27AuthFailed, InvalidPinError)
-            ):
+            if isinstance(err, E27LinkTimeout):
+                raise Elke27LinkTimeoutError(
+                    str(err) or link_timeout_message(err.phase, err.total_timeout_s),
+                    phase=err.phase,
+                    total_timeout_s=err.total_timeout_s,
+                ) from None
+            if isinstance(err, (InvalidCredentials, E27AuthFailed, InvalidPinError)):
+                raise Elke27AuthError("Authentication failed for provisioning.") from None
+            if isinstance(err, E27ProvisioningTimeout):
                 raise Elke27AuthError("Authentication failed for provisioning.") from None
             if isinstance(err, (E27LinkInvalid, InvalidLinkKeys)):
                 raise Elke27CryptoError("Link credentials appear invalid.") from None
@@ -822,10 +837,10 @@ class Elke27Client:
                 ) from None
             if isinstance(err, E27ProtocolError):
                 raise Elke27ProtocolErrorV2("Protocol error.") from None
-            if isinstance(err, (E27TransportError, OSError, ConnectionError)):
-                raise Elke27ConnectionError("Connection error.") from None
             if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
                 raise Elke27TimeoutError("Operation timed out.") from None
+            if isinstance(err, (E27TransportError, OSError, ConnectionError)):
+                raise Elke27ConnectionError("Connection error.") from None
             if isinstance(err, E27MissingContext):
                 raise Elke27ProtocolErrorV2("Protocol error.") from None
 
@@ -2268,9 +2283,14 @@ class Elke27Client:
         access_code: str,
         passphrase: str,
         client_identity: Mapping[str, str] | linking_mod.E27Identity | None = None,
+        total_timeout_s: float | None = None,
         timeout_s: float | None = None,
     ) -> LinkKeys:
-        """Provision link keys for a panel (v2 public API)."""
+        """Provision link keys for a panel (v2 public API).
+
+        ``total_timeout_s`` bounds connect, discovery nonce, and API_LINK together
+        (not per phase). ``None`` uses ``DEFAULT_LINK_TOTAL_TIMEOUT_S`` (15 s).
+        """
         if not host:
             raise Elke27InvalidArgument("host must be a non-empty string.")
         if port <= 0:
@@ -2281,6 +2301,26 @@ class Elke27Client:
             raise Elke27InvalidArgument("passphrase must be a non-empty string.")
         if client_identity is None:
             raise Elke27InvalidArgument("client_identity is required for linking.")
+        if timeout_s is not None and total_timeout_s is not None:
+            raise Elke27InvalidArgument(
+                "Pass only one of total_timeout_s or timeout_s to async_link."
+            )
+        if timeout_s is not None:
+            warnings.warn(
+                "async_link(timeout_s=...) applied that value separately to connect, "
+                "discovery, and API_LINK; it is deprecated. Use total_timeout_s for one "
+                "overall deadline.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            total_timeout_s = float(timeout_s)
+        budget = (
+            float(total_timeout_s) if total_timeout_s is not None else DEFAULT_LINK_TOTAL_TIMEOUT_S
+        )
+        if not link_total_timeout_s_is_valid(budget):
+            raise Elke27InvalidArgument(
+                "total_timeout_s must be a finite number greater than zero."
+            )
 
         self.set_client_identity(client_identity)
         identity = self._v2_client_identity
@@ -2293,9 +2333,11 @@ class Elke27Client:
             passphrase: str = dc_field(repr=False)
 
         creds = _Credentials(access_code=access_code, passphrase=passphrase)
-        timeout_value = float(timeout_s) if timeout_s is not None else 10.0
+        deadline = LinkDeadline.from_duration(budget)
         try:
-            link_keys = await self._kernel.link(panel, identity, creds, timeout_s=timeout_value)
+            link_keys = await self._kernel.link(panel, identity, creds, deadline=deadline)
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
             self._raise_v2_error(exc, phase="link")
             raise AssertionError("unreachable") from exc
@@ -3069,11 +3111,15 @@ class Elke27Client:
         client_identity: E27Identity,
         credentials: Any,
         *,
-        timeout_s: float = 10.0,
+        total_timeout_s: float | None = None,
+        timeout_s: float | None = None,
     ) -> Result[Any]:
         try:
+            budget = total_timeout_s
+            if timeout_s is not None:
+                budget = float(timeout_s)
             keys: E27LinkKeys = await self._kernel.link(
-                panel, client_identity, credentials, timeout_s=timeout_s
+                panel, client_identity, credentials, total_timeout_s=budget
             )
             return Result(ok=True, data=keys, error=None)
         except _CLIENT_EXCEPTIONS as exc:
@@ -4042,6 +4088,8 @@ class Elke27Client:
                 )
             if isinstance(err, E27LinkInvalid):
                 return InvalidLinkKeys(str(err) or "Invalid link keys.", context=context, cause=err)
+            if isinstance(err, E27LinkTimeout):
+                return err
             if isinstance(err, (E27AuthFailed, E27ProvisioningTimeout)):
                 return InvalidCredentials(
                     str(err) or "Invalid credentials.", context=context, cause=err

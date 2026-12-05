@@ -1,5 +1,12 @@
   Unreleased
 
+  - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
+    overall budget across TCP connect, discovery nonce, and API_LINK (default 15 s,
+    ``DEFAULT_LINK_TOTAL_TIMEOUT_S``). Expiry raises ``Elke27LinkTimeoutError``
+    (subclass of ``Elke27TimeoutError``) with ``phase`` and ``total_timeout_s``.
+    API_LINK silence no longer maps to ``Elke27AuthError``. ``async_link(timeout_s=...)``
+    is deprecated (warns once per call; treated as the total). Passing both timeout
+    keywords raises ``Elke27InvalidArgument``.
   - Keepalive miss budget (#149, HACS-Elk-E27 #172): after a missed
     ``system.r_u_alive`` probe the kernel sends a second probe immediately and
     disconnects only after 2 consecutive misses. ``SessionConfig``

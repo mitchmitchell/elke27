@@ -32,7 +32,6 @@ from elke27_lib.discovery import AIOELKDiscovery, async_discover_host
 from elke27_lib.errors import (
     E27HelloTimeout,
     E27ProtocolError,
-    E27ProvisioningTimeout,
     Elke27DisconnectedError,
     ProtocolError,
 )
@@ -40,6 +39,7 @@ from elke27_lib.events import ConnectionStateChanged
 from elke27_lib.framing_loop import frame_build
 from elke27_lib.hello_thread import SessionKeys
 from elke27_lib.kernel_loop import DEFAULT_EVENT_QUEUE_MAXLEN, E27Kernel
+from elke27_lib.link_deadline import LinkDeadline
 from elke27_lib.linking_thread import E27LinkKeys
 from elke27_lib.loop_bridge_thread import LoopHopClosed, LoopHopTimeout
 from elke27_lib.presentation_loop import encrypt_schema0_envelope
@@ -1928,7 +1928,8 @@ class _ChunkSocket:
 def test_discovery_nonce_split_across_chunks() -> None:
     raw = b'{"ELKWC2017":"dummy","nonce":"DUMMYNONCE"}'
     sock = _ChunkSocket([raw[:15], raw[15:]])
-    assert linking.wait_for_discovery_nonce(cast(Any, sock), timeout_s=1.0) == "DUMMYNONCE"
+    deadline = LinkDeadline.from_duration(1.0, monotonic=lambda: 0.0)
+    assert linking.wait_for_discovery_nonce(cast(Any, sock), deadline=deadline) == "DUMMYNONCE"
 
 
 def test_discovery_cap_keeps_split_hello_prefix() -> None:
@@ -1937,13 +1938,16 @@ def test_discovery_cap_keeps_split_hello_prefix() -> None:
     junk = b"x" * (linking.DISCOVERY_BUFFER_MAX - 22)
     sock = _ChunkSocket([junk, raw[:20], raw[20:]])
     assert len(junk) + len(raw) > linking.DISCOVERY_BUFFER_MAX
-    assert linking.wait_for_discovery_nonce(cast(Any, sock), timeout_s=1.0) == "DUMMYNONCE"
+    deadline = LinkDeadline.from_duration(1.0, monotonic=lambda: 0.0)
+    assert linking.wait_for_discovery_nonce(cast(Any, sock), deadline=deadline) == "DUMMYNONCE"
 
 
 def test_discovery_invalid_json_is_an_error_not_need_more_data() -> None:
     sock = _ChunkSocket([b'{"ELKWC2017":"dummy","nonce":}'])
     with pytest.raises(E27ProtocolError):
-        linking.wait_for_discovery_nonce(cast(Any, sock), timeout_s=1.0)
+        linking.wait_for_discovery_nonce(
+            cast(Any, sock), deadline=LinkDeadline.from_duration(1.0, monotonic=lambda: 0.0)
+        )
 
 
 def test_discovery_buffer_capped_for_large_nonceless_stream(
@@ -1960,10 +1964,13 @@ def test_discovery_buffer_capped_for_large_nonceless_stream(
     obj = b'{"filler":"' + b"x" * 50 + b'"}'
     stream = b'{"ELKWC2017":"dummy"}' + obj * (1_000_000 // len(obj))
     chunks = [stream[i : i + 4096] for i in range(0, len(stream), 4096)]
+    from elke27_lib.errors import E27LinkTimeout
+
     timeout_s = 1.0
     start = time.monotonic()
-    with pytest.raises(E27ProvisioningTimeout):
-        linking.wait_for_discovery_nonce(cast(Any, _ChunkSocket(chunks)), timeout_s=timeout_s)
+    deadline = LinkDeadline.from_duration(timeout_s, monotonic=time.monotonic)
+    with pytest.raises(E27LinkTimeout):
+        linking.wait_for_discovery_nonce(cast(Any, _ChunkSocket(chunks)), deadline=deadline)
     assert time.monotonic() - start <= timeout_s + 2
     assert sizes
     assert max(sizes) <= linking.DISCOVERY_BUFFER_MAX

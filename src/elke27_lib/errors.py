@@ -110,6 +110,42 @@ class E27ProvisioningRequired(E27Error):
         )
 
 
+class E27LinkTimeout(E27Error):
+    """Link attempt exceeded its overall deadline (internal)."""
+
+    def __init__(
+        self,
+        *,
+        phase: str,
+        total_timeout_s: float,
+        message: str | None = None,
+        context: E27ErrorContext | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        self.phase = str(phase)
+        self.total_timeout_s = float(total_timeout_s)
+        super().__init__(
+            message or link_timeout_message(self.phase, self.total_timeout_s),
+            code=E27ErrorCode.PROVISIONING_TIMEOUT,
+            context=context,
+            cause=cause,
+        )
+
+
+def link_timeout_message(phase: str, total_timeout_s: float) -> str:
+    limit = f"{total_timeout_s:g}"
+    if phase == "connect":
+        return (
+            f"Link did not complete within {limit} s: "
+            "could not establish a TCP connection to the panel."
+        )
+    if phase == "discovery":
+        return f"Link did not complete within {limit} s: no discovery hello from the panel."
+    if phase == "api_link":
+        return f"Link did not complete within {limit} s: no API_LINK reply from the panel."
+    return f"Link did not complete within {limit} s."
+
+
 class E27ProvisioningTimeout(E27Error):
     """
     Raised when api_link provisioning fails due to silent non-response.
@@ -609,6 +645,22 @@ class Elke27TimeoutError(Elke27TransientError):
         self, message: str = "Operation timed out.", *, user_message: str | None = None
     ) -> None:
         super().__init__(message, code="timeout", user_message=user_message)
+
+
+class Elke27LinkTimeoutError(Elke27TimeoutError):
+    """Overall ``async_link`` deadline expired in connect, discovery, or API_LINK."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        phase: str,
+        total_timeout_s: float,
+        user_message: str | None = None,
+    ) -> None:
+        self.phase = str(phase)
+        self.total_timeout_s = float(total_timeout_s)
+        super().__init__(message, user_message=user_message)
 
 
 class Elke27CommandOutcomeUnknownError(Elke27TimeoutError):

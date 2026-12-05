@@ -35,10 +35,7 @@ from elke27_lib import (
     redact_for_diagnostics,
 )
 from elke27_lib.discovery import E27System
-from elke27_lib.errors import (
-    E27ProvisioningTimeout,
-    Elke27AuthError,
-)
+from elke27_lib.errors import Elke27AuthError, InvalidCredentials
 from elke27_lib.events import (
     UNSET_AT,
     UNSET_CLASSIFICATION,
@@ -214,7 +211,7 @@ async def test_async_link_roundtrip_and_auth_error(monkeypatch: MonkeyPatch) -> 
     assert LinkKeys.from_json(keys.to_json()) == keys
 
     async def _fake_link_error(*_args: object, **_kwargs: object) -> E27LinkKeys:
-        raise E27ProvisioningTimeout("auth failed")
+        raise InvalidCredentials("auth failed")
 
     monkeypatch.setattr(kernel, "link", _fake_link_error)
     with pytest.raises(Elke27AuthError):
