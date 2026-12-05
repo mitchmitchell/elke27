@@ -41,7 +41,9 @@ async def test_kernel_link_tcp_path_runs_off_asyncio_loop_thread() -> None:
 
     kernel = E27Kernel()
     with mock.patch.object(linking_thread, "do_tcp_api_link", _fake_do_tcp_api_link):
-        await kernel.link(panel, identity, creds)
+        from elke27_lib.link_deadline import LinkDeadline
+
+        await kernel.link(panel, identity, creds, deadline=LinkDeadline.from_duration(15.0))
 
     assert "worker" in captured
     assert captured["worker"] is not threading.main_thread()

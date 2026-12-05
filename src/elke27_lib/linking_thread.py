@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
+import select
 import socket
-import time
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol, cast
@@ -19,6 +21,7 @@ from .errors import (
     E27TransportError,
 )
 from .framing_loop import DeframeState, deframe_feed
+from .link_deadline import LinkDeadline
 from .presentation_loop import decrypt_api_link_response
 
 LOG = logging.getLogger(__name__)
@@ -158,19 +161,69 @@ def recv_cleartext_json_objects(
 DISCOVERY_BUFFER_MAX = 8 * 1024
 
 
-def wait_for_discovery_nonce(sock: SocketLike, timeout_s: float = 10.0) -> str:
+def _abort_if_cancelled(cancel_event: threading.Event | None, *, phase: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise E27TransportError(
+            "Link cancelled.",
+            context=E27ErrorContext(phase=phase),
+        )
+
+
+def _poll_tcp_connect(
+    sock: socket.socket,
+    address: tuple[str, int],
+    deadline: LinkDeadline,
+    cancel_event: threading.Event | None,
+) -> None:
+    _abort_if_cancelled(cancel_event, phase="connect")
+    was_blocking = sock.getblocking()
+    sock.setblocking(False)
+    try:
+        err = sock.connect_ex(address)
+        if err in (0, errno.EISCONN):
+            return
+        if err not in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+            raise E27TransportError(
+                f"TCP connect failed: {err}",
+                context=E27ErrorContext(phase="connect"),
+            )
+        while True:
+            _abort_if_cancelled(cancel_event, phase="connect")
+            slice_s = deadline.next_wait("connect")
+            _readable, writable, exceptlist = select.select([], [sock], [sock], slice_s)
+            del _readable
+            _abort_if_cancelled(cancel_event, phase="connect")
+            if not writable and not exceptlist:
+                continue
+            pending = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if pending in (0, errno.EISCONN):
+                return
+            raise E27TransportError(
+                f"TCP connect failed: {pending}",
+                context=E27ErrorContext(phase="connect"),
+            )
+    finally:
+        sock.setblocking(was_blocking)
+
+
+def wait_for_discovery_nonce(
+    sock: SocketLike,
+    *,
+    deadline: LinkDeadline,
+    cancel_event: threading.Event | None = None,
+) -> str:
     """
     Wait for discovery hello containing ELKWC2017 and return nonce string.
 
     The receive buffer is capped at DISCOVERY_BUFFER_MAX bytes. A JSON object
     split across reads (unbalanced braces) means "need more data".
     """
-    deadline = time.monotonic() + timeout_s
     buf = bytearray()
     seen_hello = False
 
-    sock.settimeout(1.0)
-    while time.monotonic() < deadline:
+    while True:
+        _abort_if_cancelled(cancel_event, phase="discovery")
+        sock.settimeout(deadline.next_wait("discovery"))
         try:
             chunk = sock.recv(4096)
         except TimeoutError:
@@ -194,8 +247,6 @@ def wait_for_discovery_nonce(sock: SocketLike, timeout_s: float = 10.0) -> str:
                 "Discovery buffer over %d bytes without a nonce; discarding older bytes",
                 DISCOVERY_BUFFER_MAX,
             )
-            # Keep the newest DISCOVERY_BUFFER_MAX bytes, not just the last chunk, so
-            # an object split across reads keeps its opening bytes.
             del buf[:-DISCOVERY_BUFFER_MAX]
         if not seen_hello:
             if "ELKWC2017" not in buf.decode("utf-8", errors="ignore"):
@@ -205,25 +256,18 @@ def wait_for_discovery_nonce(sock: SocketLike, timeout_s: float = 10.0) -> str:
         try:
             nonce, local = parse_discovery_hello_and_local(bytes(buf))
         except json.JSONDecodeError as e:
-            # A complete object that is not valid JSON is an error, not "need more data".
             raise E27ProtocolError(
                 "Discovery hello is not valid JSON.",
                 context=E27ErrorContext(phase="discovery_parse"),
                 cause=e,
             ) from e
         except ValueError:
-            continue  # unbalanced braces: wait for the rest of the object
+            continue
         if local is not None:
             LOG.debug("Discovery LOCAL timestamp: %s", local)
         if nonce is not None:
             return nonce
-        # Every buffered object was complete and none had the nonce: drop them.
         buf.clear()
-
-    raise E27ProvisioningTimeout(
-        "Timed out waiting for discovery hello (ELKWC2017) / nonce.",
-        context=E27ErrorContext(phase="discovery"),
-    )
 
 
 def recv_cleartext_json_objects_from_bytes(data: bytes) -> list[dict[str, object]]:
@@ -339,20 +383,20 @@ def perform_api_link(
     mn_for_hash: str,
     discovery_nonce: bytes,
     seq: int = 110,
-    timeout_s: float | None = None,
+    deadline: LinkDeadline,
+    cancel_event: threading.Event | None = None,
 ) -> E27LinkKeys:
     """
-    Provisioning exchange:
+    Provisioning exchange (connect, discovery, and API_LINK share one ``deadline``):
+
     - derive pass/tempkey from (access_code, passphrase, nonce, mn, sn, cnonce)
     - send api_link (clear/unframed)
     Returns: E27LinkKeys
 
-    IMPORTANT: Per DDR-0020, incorrect creds may yield NO RESPONSE.
-    Callers should handle E27ProvisioningTimeout and prompt user to retry.
+    Per DDR-0020, incorrect creds may yield no API_LINK response; expiry raises
+    ``E27LinkTimeout`` with ``phase=\"api_link\"``.
     """
     cnonce = _random_cnonce_hex_lower(20)
-    if timeout_s is None:
-        timeout_s = 5.0
 
     nonce_text = discovery_nonce.decode("utf-8", errors="replace")
 
@@ -368,26 +412,21 @@ def perform_api_link(
     req = build_api_link_request(
         seq=seq, client_identity=client_identity, pass_hex8=pass8, cnonce_hex=cnonce
     )
-    send_unframed_json(sock, req)
+    _abort_if_cancelled(cancel_event, phase="api_link")
+    sock.settimeout(deadline.next_wait("api_link", api_link_sent=False))
+    try:
+        send_unframed_json(sock, req)
+    except E27TransportError as e:
+        if deadline.expired() and isinstance(e.__cause__, TimeoutError):
+            deadline.raise_if_expired("api_link", api_link_sent=False)
+        raise
 
-    # Response is framed+encrypted schema-0 (ciphertext lives in the frame data payload).
-    # We implement the minimal receive path here so the provisioning tool can return
-    # link credentials directly.
-    #
-    # Observed decrypted plaintext format:
-    #   [ack_byte][JSON bytes...]
-    #
-    # The JSON object contains:
-    #   {"api_link": {"enc": "<linkkey_hex>", "hmac": "<linkhmac_hex>", "error_code": 0}}
-
-    deadline = time.monotonic() + float(timeout_s)
     state = DeframeState()
     frame_no_crc: bytes | None = None
 
-    while time.monotonic() < deadline:
-        # Ensure socket timeout does not exceed remaining time
-        remaining = max(0.0, deadline - time.monotonic())
-        sock.settimeout(min(1.0, remaining))
+    while True:
+        _abort_if_cancelled(cancel_event, phase="api_link")
+        sock.settimeout(deadline.next_wait("api_link", api_link_sent=True))
         try:
             chunk = sock.recv(4096)
         except TimeoutError:
@@ -411,12 +450,6 @@ def perform_api_link(
                 break
         if frame_no_crc is not None:
             break
-
-    if frame_no_crc is None:
-        raise E27ProvisioningTimeout(
-            "Timed out waiting for framed api_link response.",
-            context=E27ErrorContext(phase="api_link_recv", detail=f"timeout_s={timeout_s}"),
-        )
 
     # frame_no_crc = protocol(1) + length_le(2) + data_frame(...)
     if len(frame_no_crc) < 3:
@@ -549,13 +582,22 @@ def do_tcp_api_link(
     client_identity: E27Identity,
     access_code: str,
     passphrase: str,
-    timeout_s: float,
+    deadline: LinkDeadline,
+    cancel_event: threading.Event | None = None,
 ) -> E27LinkKeys:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.settimeout(float(timeout_s))
-        sock.connect((host, port))
-        nonce = wait_for_discovery_nonce(sock, timeout_s=float(timeout_s))
+        if deadline.expired():
+            deadline.raise_if_expired("connect")
+        _abort_if_cancelled(cancel_event, phase="connect")
+        _poll_tcp_connect(sock, (host, port), deadline, cancel_event)
+        if deadline.expired():
+            deadline.raise_if_expired("discovery")
+        _abort_if_cancelled(cancel_event, phase="discovery")
+        nonce = wait_for_discovery_nonce(sock, deadline=deadline, cancel_event=cancel_event)
+        if deadline.expired():
+            deadline.raise_if_expired("api_link", api_link_sent=False)
+        _abort_if_cancelled(cancel_event, phase="api_link")
         nonce_bytes = nonce.encode("utf-8")
         return perform_api_link(
             sock=sock,
@@ -565,7 +607,8 @@ def do_tcp_api_link(
             mn_for_hash=client_identity.mn,
             discovery_nonce=nonce_bytes,
             seq=110,
-            timeout_s=float(timeout_s),
+            deadline=deadline,
+            cancel_event=cancel_event,
         )
     finally:
         with contextlib.suppress(OSError):

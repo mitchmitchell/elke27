@@ -81,6 +81,7 @@ from .events import (
     stamp_event,
 )
 from .handlers.area import clear_all_area_exit_delay_pending
+from .link_deadline import LinkDeadline
 from .outbound_loop import OutboundPriority
 from .pending_loop import PendingResponseManager, consume_outcome
 from .redact import redact_for_diagnostics
@@ -629,7 +630,7 @@ class E27Kernel:
         client_identity: linking.E27Identity,
         credentials: Any,
         *,
-        timeout_s: float = 10.0,
+        deadline: LinkDeadline,
     ) -> linking.E27LinkKeys:
         """
         E27Kernel.link accepts one element of the list returned by E27Kernel.discover plus
@@ -654,6 +655,7 @@ class E27Kernel:
         if not isinstance(passphrase, str) or not passphrase:
             raise KernelError("link(): credentials.passphrase (string) is required.")
 
+        cancel_event = threading.Event()
         try:
             link_keys = await asyncio.to_thread(
                 linking.do_tcp_api_link,
@@ -662,8 +664,12 @@ class E27Kernel:
                 client_identity=client_identity,
                 access_code=access_code,
                 passphrase=passphrase,
-                timeout_s=float(timeout_s),
+                deadline=deadline,
+                cancel_event=cancel_event,
             )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
         except (E27Error, OSError, RuntimeError, ValueError) as e:
             raise KernelError(f"Linking failed for {host}:{port}: {e}") from e
 

@@ -48,8 +48,11 @@ def test_link_raw_framed_and_deframed_buffers() -> None:
 
     client_identity = E27Identity(mn=mn, sn=sn, fwver=fwver, hwver=hwver, osver=osver)
 
+    from elke27_lib.link_deadline import LinkDeadline
+
+    link_deadline = LinkDeadline.from_duration(timeout_s)
     with socket.create_connection((host, port), timeout=timeout_s) as sock:
-        nonce = wait_for_discovery_nonce(sock, timeout_s=timeout_s)
+        nonce = wait_for_discovery_nonce(sock, deadline=link_deadline)
         cnonce = os.urandom(20).hex().lower()
         pass8, tempkey_hex = derive_pass_tempkey_with_cnonce(
             access_code=access_code,
