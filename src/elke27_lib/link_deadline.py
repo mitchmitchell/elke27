@@ -38,16 +38,23 @@ class LinkDeadline:
         )
 
     def remaining(self) -> float:
-        return self.expiry - self._monotonic()
+        return max(0.0, self.expiry - self._monotonic())
+
+    def expired(self) -> bool:
+        return self._monotonic() >= self.expiry
 
     def slice_timeout(self) -> float:
-        return min(LINK_WAIT_SLICE_S, max(0.0, self.remaining()))
+        return min(LINK_WAIT_SLICE_S, self.remaining())
 
-    def raise_if_expired(self, phase: str) -> None:
+    def raise_if_expired(self, phase: str, *, api_link_sent: bool = False) -> None:
         from .errors import E27LinkTimeout
 
-        if self.remaining() <= 0:
-            raise E27LinkTimeout(phase=phase, total_timeout_s=self.total_timeout_s)
+        if self.expired():
+            raise E27LinkTimeout(
+                phase=phase,
+                total_timeout_s=self.total_timeout_s,
+                api_link_sent=api_link_sent,
+            )
 
 
 def link_total_timeout_s_is_valid(value: float) -> bool:

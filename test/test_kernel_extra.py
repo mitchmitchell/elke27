@@ -23,6 +23,7 @@ from elke27_lib.kernel_loop import (
     KernelMissingContextError,
     RequestRegistry,
 )
+from elke27_lib.link_deadline import LinkDeadline
 from test.helpers.keepalive_link import until
 
 
@@ -207,31 +208,37 @@ async def test_link_validation_and_success(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(asyncio, "to_thread", _to_thread)
 
-    keys = await kernel.link(panel, _identity(), _Creds(), total_timeout_s=0.01)
+    keys = await kernel.link(
+        panel, _identity(), _Creds(), deadline=LinkDeadline.from_duration(0.01)
+    )
     assert keys.linkkey_hex == "bb"
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), None, total_timeout_s=0.01)
+        await kernel.link(panel, _identity(), None, deadline=LinkDeadline.from_duration(0.01))
 
     class _BadCreds:
         access_code = ""
         passphrase = "x"
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _BadCreds(), total_timeout_s=0.01)
+        await kernel.link(
+            panel, _identity(), _BadCreds(), deadline=LinkDeadline.from_duration(0.01)
+        )
 
     class _BadCreds2:
         access_code = "1"
         passphrase = ""
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _BadCreds2(), total_timeout_s=0.01)
+        await kernel.link(
+            panel, _identity(), _BadCreds2(), deadline=LinkDeadline.from_duration(0.01)
+        )
 
     monkeypatch.setattr(
         linking, "perform_api_link", lambda **_k: (_ for _ in ()).throw(E27Error("no"))
     )
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _Creds(), total_timeout_s=0.01)
+        await kernel.link(panel, _identity(), _Creds(), deadline=LinkDeadline.from_duration(0.01))
 
 
 @pytest.mark.asyncio

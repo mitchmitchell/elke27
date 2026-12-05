@@ -118,21 +118,26 @@ class E27LinkTimeout(E27Error):
         *,
         phase: str,
         total_timeout_s: float,
+        api_link_sent: bool = False,
         message: str | None = None,
         context: E27ErrorContext | None = None,
         cause: BaseException | None = None,
     ) -> None:
         self.phase = str(phase)
         self.total_timeout_s = float(total_timeout_s)
+        self.api_link_sent = bool(api_link_sent)
         super().__init__(
-            message or link_timeout_message(self.phase, self.total_timeout_s),
+            message
+            or link_timeout_message(
+                self.phase, self.total_timeout_s, api_link_sent=self.api_link_sent
+            ),
             code=E27ErrorCode.PROVISIONING_TIMEOUT,
             context=context,
             cause=cause,
         )
 
 
-def link_timeout_message(phase: str, total_timeout_s: float) -> str:
+def link_timeout_message(phase: str, total_timeout_s: float, *, api_link_sent: bool = False) -> str:
     limit = f"{total_timeout_s:g}"
     if phase == "connect":
         return (
@@ -142,7 +147,9 @@ def link_timeout_message(phase: str, total_timeout_s: float) -> str:
     if phase == "discovery":
         return f"Link did not complete within {limit} s: no discovery hello from the panel."
     if phase == "api_link":
-        return f"Link did not complete within {limit} s: no API_LINK reply from the panel."
+        if api_link_sent:
+            return f"Link did not complete within {limit} s: no API_LINK reply from the panel."
+        return f"Link did not complete within {limit} s: ran out of time before sending API_LINK."
     return f"Link did not complete within {limit} s."
 
 

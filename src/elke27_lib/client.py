@@ -448,6 +448,32 @@ def _iter_causes(exc: BaseException) -> Iterable[BaseException]:
         current = current.__cause__ or current.__context__
 
 
+def _resolve_link_total_timeout_s(
+    *,
+    total_timeout_s: float | None,
+    timeout_s: float | None,
+    stacklevel: int,
+) -> float:
+    if timeout_s is not None and total_timeout_s is not None:
+        raise Elke27InvalidArgument("Pass only one of total_timeout_s or timeout_s to async_link.")
+    if timeout_s is not None:
+        warnings.warn(
+            "async_link(timeout_s=...) applied that value separately to connect, "
+            "discovery, and API_LINK; it is deprecated. Use total_timeout_s for one "
+            "overall deadline.",
+            DeprecationWarning,
+            stacklevel=stacklevel,
+        )
+        budget = float(timeout_s)
+    elif total_timeout_s is not None:
+        budget = float(total_timeout_s)
+    else:
+        budget = DEFAULT_LINK_TOTAL_TIMEOUT_S
+    if not link_total_timeout_s_is_valid(budget):
+        raise Elke27InvalidArgument("total_timeout_s must be a finite number greater than zero.")
+    return budget
+
+
 def _link_required_from(err: BaseException) -> Elke27LinkRequiredError:
     code = getattr(err, "panel_error_code", None)
     msg = getattr(err, "panel_error_message", None)
@@ -799,6 +825,16 @@ class Elke27Client:
 
     def _raise_v2_error(self, exc: BaseException, *, phase: str) -> None:
         del phase
+        for err in _iter_causes(exc):
+            if isinstance(err, E27LinkTimeout):
+                raise Elke27LinkTimeoutError(
+                    str(err)
+                    or link_timeout_message(
+                        err.phase, err.total_timeout_s, api_link_sent=err.api_link_sent
+                    ),
+                    phase=err.phase,
+                    total_timeout_s=err.total_timeout_s,
+                ) from None
         saw_kernel_wrapper = False
         for err in _iter_causes(exc):
             if isinstance(err, E27ProvisioningRequired):
@@ -812,12 +848,6 @@ class Elke27Client:
             if isinstance(err, KernelError):
                 saw_kernel_wrapper = True
                 continue
-            if isinstance(err, E27LinkTimeout):
-                raise Elke27LinkTimeoutError(
-                    str(err) or link_timeout_message(err.phase, err.total_timeout_s),
-                    phase=err.phase,
-                    total_timeout_s=err.total_timeout_s,
-                ) from None
             if isinstance(err, (InvalidCredentials, E27AuthFailed, InvalidPinError)):
                 raise Elke27AuthError("Authentication failed for provisioning.") from None
             if isinstance(err, E27ProvisioningTimeout):
@@ -837,10 +867,10 @@ class Elke27Client:
                 ) from None
             if isinstance(err, E27ProtocolError):
                 raise Elke27ProtocolErrorV2("Protocol error.") from None
-            if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
-                raise Elke27TimeoutError("Operation timed out.") from None
             if isinstance(err, (E27TransportError, OSError, ConnectionError)):
                 raise Elke27ConnectionError("Connection error.") from None
+            if isinstance(err, (TimeoutError, asyncio.TimeoutError)):
+                raise Elke27TimeoutError("Operation timed out.") from None
             if isinstance(err, E27MissingContext):
                 raise Elke27ProtocolErrorV2("Protocol error.") from None
 
@@ -2301,26 +2331,11 @@ class Elke27Client:
             raise Elke27InvalidArgument("passphrase must be a non-empty string.")
         if client_identity is None:
             raise Elke27InvalidArgument("client_identity is required for linking.")
-        if timeout_s is not None and total_timeout_s is not None:
-            raise Elke27InvalidArgument(
-                "Pass only one of total_timeout_s or timeout_s to async_link."
-            )
-        if timeout_s is not None:
-            warnings.warn(
-                "async_link(timeout_s=...) applied that value separately to connect, "
-                "discovery, and API_LINK; it is deprecated. Use total_timeout_s for one "
-                "overall deadline.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            total_timeout_s = float(timeout_s)
-        budget = (
-            float(total_timeout_s) if total_timeout_s is not None else DEFAULT_LINK_TOTAL_TIMEOUT_S
+        budget = _resolve_link_total_timeout_s(
+            total_timeout_s=total_timeout_s,
+            timeout_s=timeout_s,
+            stacklevel=2,
         )
-        if not link_total_timeout_s_is_valid(budget):
-            raise Elke27InvalidArgument(
-                "total_timeout_s must be a finite number greater than zero."
-            )
 
         self.set_client_identity(client_identity)
         identity = self._v2_client_identity
@@ -2336,9 +2351,7 @@ class Elke27Client:
         deadline = LinkDeadline.from_duration(budget)
         try:
             link_keys = await self._kernel.link(panel, identity, creds, deadline=deadline)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
+        except Exception as exc:  # noqa: BLE001 -- maps library errors; cancellation and exit pass through
             self._raise_v2_error(exc, phase="link")
             raise AssertionError("unreachable") from exc
         return LinkKeys(
@@ -3115,11 +3128,16 @@ class Elke27Client:
         timeout_s: float | None = None,
     ) -> Result[Any]:
         try:
-            budget = total_timeout_s
-            if timeout_s is not None:
-                budget = float(timeout_s)
+            budget = _resolve_link_total_timeout_s(
+                total_timeout_s=total_timeout_s,
+                timeout_s=timeout_s,
+                stacklevel=2,
+            )
             keys: E27LinkKeys = await self._kernel.link(
-                panel, client_identity, credentials, total_timeout_s=budget
+                panel,
+                client_identity,
+                credentials,
+                deadline=LinkDeadline.from_duration(budget),
             )
             return Result(ok=True, data=keys, error=None)
         except _CLIENT_EXCEPTIONS as exc:
@@ -4080,6 +4098,8 @@ class Elke27Client:
             # before the generic protocol -> CryptoError mapping below.
             if isinstance(err, E27LinkSlotsFull):
                 return err
+            if isinstance(err, E27LinkTimeout):
+                return err
 
         for err in _iter_causes(exc):
             if isinstance(err, E27ProvisioningRequired):
@@ -4088,8 +4108,6 @@ class Elke27Client:
                 )
             if isinstance(err, E27LinkInvalid):
                 return InvalidLinkKeys(str(err) or "Invalid link keys.", context=context, cause=err)
-            if isinstance(err, E27LinkTimeout):
-                return err
             if isinstance(err, (E27AuthFailed, E27ProvisioningTimeout)):
                 return InvalidCredentials(
                     str(err) or "Invalid credentials.", context=context, cause=err

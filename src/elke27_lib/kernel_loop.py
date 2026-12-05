@@ -81,7 +81,7 @@ from .events import (
     stamp_event,
 )
 from .handlers.area import clear_all_area_exit_delay_pending
-from .link_deadline import DEFAULT_LINK_TOTAL_TIMEOUT_S, LinkDeadline
+from .link_deadline import LinkDeadline
 from .outbound_loop import OutboundPriority
 from .pending_loop import PendingResponseManager, consume_outcome
 from .redact import redact_for_diagnostics
@@ -630,8 +630,7 @@ class E27Kernel:
         client_identity: linking.E27Identity,
         credentials: Any,
         *,
-        deadline: LinkDeadline | None = None,
-        total_timeout_s: float | None = None,
+        deadline: LinkDeadline,
     ) -> linking.E27LinkKeys:
         """
         E27Kernel.link accepts one element of the list returned by E27Kernel.discover plus
@@ -655,14 +654,6 @@ class E27Kernel:
             raise KernelError("link(): credentials.access_code (string) is required.")
         if not isinstance(passphrase, str) or not passphrase:
             raise KernelError("link(): credentials.passphrase (string) is required.")
-
-        if deadline is None:
-            budget = (
-                float(total_timeout_s)
-                if total_timeout_s is not None
-                else DEFAULT_LINK_TOTAL_TIMEOUT_S
-            )
-            deadline = LinkDeadline.from_duration(budget)
 
         cancel_event = threading.Event()
         try:

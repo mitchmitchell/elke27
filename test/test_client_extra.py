@@ -118,9 +118,9 @@ def test_raise_v2_error_mapping() -> None:
         client._raise_v2_error(E27ProtocolError("x"), phase="p")
     with pytest.raises(Elke27ConnectionError):
         client._raise_v2_error(E27TransportError("x"), phase="p")
-    with pytest.raises(Elke27TimeoutError):
+    with pytest.raises(Elke27ConnectionError):
         client._raise_v2_error(TimeoutError(), phase="p")
-    with pytest.raises(Elke27TimeoutError):
+    with pytest.raises(Elke27ConnectionError):
         client._raise_v2_error(TimeoutError("x"), phase="p")
     with pytest.raises(Elke27ProtocolErrorV2):
         client._raise_v2_error(RuntimeError("x"), phase="p")
