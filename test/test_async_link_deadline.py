@@ -22,6 +22,7 @@ from elke27_lib import linking_thread as linking
 from elke27_lib.errors import (
     E27AuthFailed,
     E27LinkTimeout,
+    E27ProvisioningTimeout,
     InvalidCredentials,
     link_timeout_message,
 )
@@ -357,6 +358,28 @@ async def test_async_link_maps_link_timeout_error(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
+async def test_async_link_maps_provisioning_timeout_to_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+
+    async def _silent(
+        _self: E27Kernel, _panel: object, _identity: object, _creds: object, **_kw: object
+    ) -> E27LinkKeys:
+        raise KernelError("wrap") from E27ProvisioningTimeout("silent")
+
+    monkeypatch.setattr(E27Kernel, "link", _silent)
+    with pytest.raises(Elke27AuthError):
+        await client.async_link(
+            "1.2.3.4",
+            2101,
+            access_code="1",
+            passphrase="2",
+            client_identity={"mn": "222", "sn": "00000001"},
+        )
+
+
+@pytest.mark.asyncio
 async def test_async_link_maps_credential_errors_to_auth(monkeypatch: pytest.MonkeyPatch) -> None:
     client = Elke27Client()
 
@@ -676,6 +699,54 @@ async def test_deprecation_warns_before_invalid_total() -> None:
             )
     dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
     assert len(dep) == 1
+
+
+def test_link_timeout_message_generic_phase() -> None:
+    assert link_timeout_message("other", 4.0) == "Link did not complete within 4 s."
+
+
+def test_raise_if_expired_noop_when_time_remains() -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(3.0, monotonic=clock.monotonic)
+    deadline.raise_if_expired("connect")
+
+
+def test_do_tcp_immediate_connect_errno_raises_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sock = ScriptedLinkSocket(clock=VirtualClock(), connect_errno=errno.ECONNREFUSED)
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    with pytest.raises(linking.E27TransportError):
+        linking.do_tcp_api_link(
+            "127.0.0.1",
+            1,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            deadline=LinkDeadline.from_duration(3.0),
+        )
+
+
+def test_send_transport_error_re_raised_before_expiry() -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(5.0, monotonic=clock.monotonic)
+
+    class _SendFail(ScriptedLinkSocket):
+        def sendall(self, data: bytes) -> None:
+            del data
+            raise OSError("send refused")
+
+    sock = _SendFail(clock=clock)
+    with pytest.raises(linking.E27TransportError):
+        linking.perform_api_link(
+            sock=sock,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            mn_for_hash="m",
+            discovery_nonce=b"n",
+            deadline=deadline,
+        )
 
 
 def test_api_link_timeout_messages_differ() -> None:

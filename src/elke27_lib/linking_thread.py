@@ -175,8 +175,6 @@ def _poll_tcp_connect(
     deadline: LinkDeadline,
     cancel_event: threading.Event | None,
 ) -> None:
-    if deadline.expired():
-        deadline.raise_if_expired("connect")
     _abort_if_cancelled(cancel_event, phase="connect")
     was_blocking = sock.getblocking()
     sock.setblocking(False)
@@ -460,9 +458,6 @@ def perform_api_link(
                 break
         if frame_no_crc is not None:
             break
-
-    if frame_no_crc is None:
-        deadline.raise_if_expired("api_link", api_link_sent=True)
 
     # frame_no_crc = protocol(1) + length_le(2) + data_frame(...)
     if len(frame_no_crc) < 3:
