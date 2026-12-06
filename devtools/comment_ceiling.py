@@ -93,7 +93,6 @@ COMMENT_CEILING: dict[str, int] = {
     "test/test_linking.py": 3,
     "test/test_live_e27_new_domains.py": 3,
     "test/test_outbound.py": 7,
-    "test/test_outbound_queue.py": 1,
     "test/test_panel_errors_ready_night.py": 1,
     "test/test_panel_version_info.py": 9,
     "test/test_placeholder.py": 1,

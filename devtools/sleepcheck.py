@@ -97,7 +97,7 @@ SLEEP_CEILING: dict[str, int] = {
     "test/test_live_e27_chime.py": 3,
     "test/test_live_e27_closet_door_lock.py": 3,
     "test/test_live_e27_log.py": 3,
-    "test/test_outbound_queue.py": 12,
+    "test/test_outbound_queue.py": 8,
     "test/test_panel_errors_ready_night.py": 2,
     "test/test_pr_c_loop_fixes.py": 18,
     "test/test_publication_timeout.py": 9,
