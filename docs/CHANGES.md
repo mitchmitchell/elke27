@@ -117,6 +117,24 @@
     after a failed reconnect of an already-ended loop, instead of counting
     event-loop yields.
 
+  - Session inventory on the snapshot (Elk-E27 #172
+    https://github.com/mitchmitchell/Elk-E27/issues/172, planned for 0.7.0):
+    ``PanelSnapshot`` has a new field ``inventory`` (default ``None``) holding a
+    frozen ``PanelInventory`` (exported from ``elke27_lib``) with the ids the panel
+    reported as configured this session: ``areas``, ``zones`` and ``outputs``, plus
+    ``lights``, ``barriers``, ``locks`` and ``thermostats``. It is ``None`` until the
+    client is READY, is stamped in the same snapshot that READY makes true, and is
+    ``None`` again after a disconnect until the next session is READY. It comes from
+    the configured lists, not from ``zones`` and the other maps, which also hold ids
+    that were only asked about. ``lights``, ``barriers``, ``locks`` and
+    ``thermostats`` are ``None`` when that domain's configured list has not completed
+    (READY does not wait for them); they join the inventory when it completes and
+    are never an empty guess. The inventory does not change during a session, so a
+    configuration refresh is seen on the next session. Why: an id missing from the
+    panel's configured list (an unused zone) was indistinguishable from a dropped
+    link, so its entity stayed ``unavailable`` after a reconnect. Additive; nothing
+    existing changes.
+
   Area Delay, Arm Night Stay Instant, Status Read Publication (0.6.0, 2026-11-17)
 
   - Entry/exit delay (#92, #141): public ``AreaState`` exposes ``delay_state``

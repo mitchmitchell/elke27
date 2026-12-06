@@ -347,6 +347,29 @@ class ThermostatState:
 
 
 @dataclass(frozen=True, slots=True)
+class PanelInventory:
+    """
+    The ids the panel reported as configured for the current session.
+
+    ``areas``, ``zones`` and ``outputs`` are always present: a snapshot carries a
+    ``PanelInventory`` only once those three lists are complete. ``lights``,
+    ``barriers``, ``locks`` and ``thermostats`` are ``None`` while that domain's
+    configured list has not completed in this session (the panel may not
+    answer for it), and are never an empty guess. An id absent from a set that is
+    not ``None`` is not configured on the panel, even when the matching
+    ``PanelSnapshot`` map holds it because the id was only asked about.
+    """
+
+    areas: frozenset[int]
+    zones: frozenset[int]
+    outputs: frozenset[int]
+    lights: frozenset[int] | None = None
+    barriers: frozenset[int] | None = None
+    locks: frozenset[int] | None = None
+    thermostats: frozenset[int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class PanelSnapshot:
     """
     Immutable, atomic snapshot of panel state.
@@ -354,6 +377,9 @@ class PanelSnapshot:
     The snapshot is replaced wholesale when new data is available. Consumers
     should treat the entire snapshot as immutable and replace references when
     updated rather than mutating fields in place.
+
+    ``inventory`` is ``None`` until the session is READY and is stamped in the same
+    snapshot that READY makes true; see ``PanelInventory``.
     """
 
     panel: PanelInfo
@@ -372,6 +398,7 @@ class PanelSnapshot:
     stale: bool = False
     stale_area_ids: frozenset[int] = frozenset()
     stale_zone_ids: frozenset[int] = frozenset()
+    inventory: PanelInventory | None = None
 
     @classmethod
     def empty(cls) -> PanelSnapshot:
@@ -393,6 +420,7 @@ class PanelSnapshot:
             stale=False,
             stale_area_ids=frozenset(),
             stale_zone_ids=frozenset(),
+            inventory=None,
         )
 
     @property
