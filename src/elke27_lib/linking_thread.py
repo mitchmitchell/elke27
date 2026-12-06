@@ -21,7 +21,7 @@ from .errors import (
     E27TransportError,
 )
 from .framing_loop import DeframeState, deframe_feed
-from .link_deadline import LinkDeadline, LinkProgress
+from .link_deadline import LinkDeadline, LinkPhase, LinkProgress
 from .presentation_loop import decrypt_api_link_response
 
 LOG = logging.getLogger(__name__)
@@ -171,7 +171,7 @@ def _abort_if_cancelled(cancel_event: threading.Event | None, *, phase: str) -> 
 
 def _note_link_progress(
     progress: LinkProgress | None,
-    phase: str,
+    phase: LinkPhase,
     *,
     api_link_sent: bool | None = None,
 ) -> None:
@@ -431,7 +431,7 @@ def perform_api_link(
     try:
         send_unframed_json(sock, req)
     except E27TransportError as e:
-        if deadline.expired() and isinstance(e.__cause__, TimeoutError):
+        if isinstance(e.__cause__, TimeoutError):
             deadline.raise_if_expired("api_link", api_link_sent=False)
         raise
 
@@ -602,6 +602,7 @@ def do_tcp_api_link(
     cancel_event: threading.Event | None = None,
     progress: LinkProgress | None = None,
 ) -> E27LinkKeys:
+    deadline.raise_if_expired("connect")
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         _note_link_progress(progress, "connect")

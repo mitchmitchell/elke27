@@ -3,7 +3,9 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
+
+LinkPhase = Literal["connect", "discovery", "api_link"]
 
 LINK_WAIT_SLICE_S: Final[float] = 1.0
 
@@ -37,9 +39,6 @@ class LinkDeadline:
             _monotonic=monotonic,
         )
 
-    def expired(self) -> bool:
-        return self._monotonic() >= self.expiry
-
     def remaining_s(self) -> float:
         return max(0.0, self.expiry - self._monotonic())
 
@@ -70,7 +69,7 @@ class LinkDeadline:
 
 @dataclass
 class LinkProgress:
-    phase: str = "connect"
+    phase: LinkPhase = "connect"
     api_link_sent: bool = False
 
 
