@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 
 import pytest
 
+import elke27_lib
 from elke27_lib import PanelInventory
 from elke27_lib.client import Elke27Client
-from elke27_lib.types import Elke27Event
+from elke27_lib.types import Elke27Event, PanelSnapshot
 from test.helpers.inventory_panel import (
     GATE_TIMEOUT_S,
     EventGate,
@@ -28,6 +30,7 @@ ALL_DOMAINS = {
     "lock": [3],
     "tstat": [2, 6],
 }
+FIELDS = ("areas", "zones", "outputs", "lights", "barriers", "locks", "thermostats")
 
 
 class _Observed:
@@ -289,4 +292,165 @@ async def test_ready_with_nothing_configured_still_carries_an_empty_inventory(
     inventory = client.snapshot.inventory
     assert inventory is not None
     assert inventory.areas == inventory.zones == inventory.outputs == frozenset()
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_every_inventory_field_is_a_frozen_copy_and_the_inventory_hashes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    await connect_inventory_panel(monkeypatch, client, ALL_DOMAINS)
+    complete = EventGate(
+        client,
+        lambda: client.snapshot.inventory is not None
+        and all(getattr(client.snapshot.inventory, name) is not None for name in FIELDS),
+    )
+    await complete.wait()
+    inventory = client.snapshot.inventory
+    assert inventory is not None
+    for name in FIELDS:
+        assert type(getattr(inventory, name)) is frozenset, name
+    assert isinstance(hash(inventory), int)
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("domain", "field"),
+    [("light", "lights"), ("barrier", "barriers"), ("lock", "locks"), ("tstat", "thermostats")],
+)
+async def test_every_late_domain_is_in_the_snapshot_when_it_announces_itself(
+    monkeypatch: pytest.MonkeyPatch, domain: str, field: str
+) -> None:
+    client = Elke27Client()
+    seen: list[object] = []
+
+    def _on_event(evt: object) -> None:
+        if getattr(evt, "raw_type", None) == f"{domain}_configured_inventory_ready":
+            inventory = client.snapshot.inventory
+            seen.append(None if inventory is None else getattr(inventory, field))
+
+    client.subscribe(_on_event)
+    session = await connect_inventory_panel(monkeypatch, client, SMALL, refuse_configured=[domain])
+    assert await client.wait_ready(GATE_TIMEOUT_S)
+    inventory = client.snapshot.inventory
+    assert inventory is not None
+    assert getattr(inventory, field) is None
+    session.refuse_configured.clear()
+    session.ids[domain] = [2, 4]
+    announced = EventGate(client, lambda: bool(seen))
+    await client.async_refresh_domain_config(domain)
+    await announced.wait()
+    assert seen[-1] == frozenset({2, 4})
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_each_optional_domain_waits_for_its_own_completeness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    await connect_inventory_panel(
+        monkeypatch, client, ALL_DOMAINS, refuse_configured=["barrier", "tstat"]
+    )
+    assert await client.wait_ready(GATE_TIMEOUT_S)
+    settled = EventGate(
+        client,
+        lambda: client.snapshot.inventory is not None
+        and client.snapshot.inventory.lights is not None
+        and client.snapshot.inventory.locks is not None,
+    )
+    await settled.wait()
+    inventory = client.snapshot.inventory
+    assert inventory is not None
+    assert inventory.lights == frozenset({2, 4})
+    assert inventory.locks == frozenset({3})
+    assert inventory.barriers is None
+    assert inventory.thermostats is None
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_areas_and_outputs_do_not_change_within_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    session = await connect_inventory_panel(monkeypatch, client, SMALL)
+    assert await client.wait_ready(GATE_TIMEOUT_S)
+    before = client.snapshot.inventory
+    assert before is not None
+    session.ids["area"] = [1, 2, 4]
+    session.ids["output"] = [7, 8]
+    announced: set[str] = set()
+
+    def _on_event(evt: object) -> None:
+        announced.add(str(getattr(evt, "raw_type", "")))
+
+    client.subscribe(_on_event)
+    refreshed = EventGate(
+        client,
+        lambda: 4 in client.snapshot.areas and "output_configured_inventory_ready" in announced,
+    )
+    await client.async_refresh_domain_config("area")
+    await client.async_refresh_domain_config("output")
+    await refreshed.wait()
+    republished = EventGate(client, lambda: 99 in client.snapshot.zones)
+    session.push({"seq": 0, "zone": {"get_status": {"zone_id": 99, "error_code": 0}}})
+    await republished.wait()
+    assert client.snapshot.inventory == before
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_inventory_areas_ignore_an_area_seen_after_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    session = await connect_inventory_panel(monkeypatch, client, SMALL)
+    assert await client.wait_ready(GATE_TIMEOUT_S)
+    holds_99 = EventGate(client, lambda: 99 in client.snapshot.areas)
+    session.push({"seq": 0, "area": {"get_status": {"area_id": 99, "error_code": 0}}})
+    await holds_99.wait()
+    inventory = client.snapshot.inventory
+    assert inventory is not None
+    assert 99 not in inventory.areas
+    assert inventory.areas == frozenset({1, 2})
+    await client.async_disconnect()
+
+
+def test_a_snapshot_with_no_session_carries_no_inventory() -> None:
+    assert PanelSnapshot.empty().inventory is None
+    assert Elke27Client().snapshot.inventory is None
+    field = {f.name: f for f in dataclasses.fields(PanelSnapshot)}["inventory"]
+    assert field.default is None
+
+
+def test_optional_domains_default_to_unknown_not_empty() -> None:
+    inventory = PanelInventory(areas=frozenset(), zones=frozenset(), outputs=frozenset())
+    assert inventory.lights is None
+    assert inventory.barriers is None
+    assert inventory.locks is None
+    assert inventory.thermostats is None
+
+
+def test_panel_inventory_is_exported_from_the_package() -> None:
+    assert "PanelInventory" in elke27_lib.__all__
+    assert elke27_lib.PanelInventory is PanelInventory
+
+
+@pytest.mark.asyncio
+async def test_an_area_seen_before_ready_is_not_in_the_inventory_unless_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Elke27Client()
+    session = await connect_inventory_panel(monkeypatch, client, SMALL)
+    holds_99 = EventGate(client, lambda: 99 in client.snapshot.areas)
+    session.push({"seq": 0, "area": {"get_status": {"area_id": 99, "error_code": 0}}})
+    await holds_99.wait()
+    assert await client.wait_ready(GATE_TIMEOUT_S)
+    inventory = client.snapshot.inventory
+    assert inventory is not None
+    assert 99 in client.snapshot.areas
+    assert inventory.areas == frozenset({1, 2})
     await client.async_disconnect()

@@ -37,6 +37,7 @@ from collections.abc import (
 )
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
 
 _QueueEmpty = __import__("queue").Empty
@@ -1426,29 +1427,26 @@ class Elke27Client:
             return None
         inv = self._kernel.state.inventory
         prior = self._inventory_stamp
-        self._inventory_stamp = PanelInventory(
-            areas=prior.areas if prior else frozenset(inv.configured_areas),
-            zones=prior.zones if prior else frozenset(inv.configured_zones),
-            outputs=prior.outputs if prior else frozenset(inv.configured_outputs),
+        fixed = (
+            prior
+            if prior is not None
+            else PanelInventory(
+                areas=frozenset(inv.configured_areas),
+                zones=frozenset(inv.configured_zones),
+                outputs=frozenset(inv.configured_outputs),
+            )
+        )
+        self._inventory_stamp = dc_replace(
+            fixed,
             lights=_stamp_domain(
-                prior.lights if prior else None,
-                inv.configured_lights,
-                inv.configured_lights_complete,
+                fixed.lights, inv.configured_lights, inv.configured_lights_complete
             ),
             barriers=_stamp_domain(
-                prior.barriers if prior else None,
-                inv.configured_barriers,
-                inv.configured_barriers_complete,
+                fixed.barriers, inv.configured_barriers, inv.configured_barriers_complete
             ),
-            locks=_stamp_domain(
-                prior.locks if prior else None,
-                inv.configured_locks,
-                inv.configured_locks_complete,
-            ),
+            locks=_stamp_domain(fixed.locks, inv.configured_locks, inv.configured_locks_complete),
             thermostats=_stamp_domain(
-                prior.thermostats if prior else None,
-                inv.configured_tstats,
-                inv.configured_tstats_complete,
+                fixed.thermostats, inv.configured_tstats, inv.configured_tstats_complete
             ),
         )
         return self._inventory_stamp
@@ -1498,6 +1496,7 @@ class Elke27Client:
         if self.is_ready and not self._ready_event.is_set():
             if self._snapshot.inventory is None:
                 self._replace_snapshot()
+                return
             self._ready_event.set()
 
     def _reset_ready_event(self) -> None:
