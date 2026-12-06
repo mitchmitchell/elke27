@@ -4,6 +4,7 @@ import asyncio
 import concurrent.futures
 import errno
 import inspect
+import math
 import socket
 import threading
 import warnings
@@ -18,6 +19,9 @@ from elke27_lib import (
     Elke27ConnectionError,
     Elke27InvalidArgument,
     Elke27LinkTimeoutError,
+    Elke27TimeoutError,
+    LinkKeys,
+    link_deadline,
 )
 from elke27_lib import linking_thread as linking
 from elke27_lib.errors import (
@@ -43,6 +47,8 @@ from test.helpers.panel_simulator import (
 )
 
 HELLO = b'{"ELKWC2017":"x","nonce":"n"}'
+G8_HELLO = b'{"ELKWC2017":"Hello","nonce":"n"}'
+IDENTITY_MAP = {"mn": "222", "sn": "00000001"}
 
 
 @dataclass
@@ -132,6 +138,141 @@ class ScriptedLinkSocket:
 
 def _identity() -> E27Identity:
     return E27Identity(mn="m", sn="s", fwver="1", hwver="1", osver="1")
+
+
+@dataclass
+class G8Clock:
+    now: float = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@dataclass
+class G8Socket:
+    clock: G8Clock
+    deadline_expiry: float
+    recv_script: list[tuple[object, ...]] = field(default_factory=list)
+    connect_errno: int = 0
+    connect_raises: BaseException | None = None
+    send_raises: BaseException | None = None
+    on_first_recv: threading.Event | None = None
+    timeouts: list[tuple[float, float]] = field(default_factory=list)
+    sends: list[tuple[float | None, float]] = field(default_factory=list)
+    recv_calls: int = 0
+    closed: bool = False
+    _timeout: float | None = None
+    _blocking: bool = True
+
+    def _remaining(self) -> float:
+        return max(0.0, self.deadline_expiry - self.clock.now)
+
+    def settimeout(self, value: float | None) -> None:
+        if value is not None:
+            self.timeouts.append((float(value), self._remaining()))
+        self._timeout = value
+
+    def gettimeout(self) -> float | None:
+        return self._timeout
+
+    def getblocking(self) -> bool:
+        return self._blocking
+
+    def setblocking(self, value: bool) -> None:
+        self._blocking = value
+
+    def connect_ex(self, _address: object) -> int:
+        if self.connect_raises is not None:
+            raise self.connect_raises
+        return self.connect_errno
+
+    def getsockopt(self, _level: int, _optname: int) -> int:
+        return 0
+
+    def recv(self, _n: int) -> bytes:
+        self.recv_calls += 1
+        if self.on_first_recv is not None and self.recv_calls == 1:
+            self.on_first_recv.set()
+        handed = 1.0 if self._timeout is None else float(self._timeout)
+        if self.recv_script:
+            step = self.recv_script.pop(0)
+            if step and step[0] == "data" and len(step) >= 3:
+                wait_raw = step[1]
+                payload = step[2]
+                assert isinstance(wait_raw, (int, float))
+                assert isinstance(payload, bytes)
+                wait_s = float(wait_raw)
+                if wait_s <= handed:
+                    self.clock.now += wait_s
+                    return payload
+                self.recv_script.insert(0, ("data", wait_s - handed, payload))
+        self.clock.now += handed
+        raise TimeoutError
+
+    def sendall(self, data: bytes) -> None:
+        del data
+        self.sends.append((self._timeout, self._remaining()))
+        if self.send_raises is not None:
+            raise self.send_raises
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _assert_g8_socket(sock: G8Socket) -> None:
+    for handed, remaining in sock.timeouts:
+        assert 0.0 < handed <= min(1.0, remaining), (handed, remaining)
+    for in_force, remaining in sock.sends:
+        assert in_force is not None
+        assert 0.0 < in_force <= min(1.0, remaining), (in_force, remaining)
+
+
+def _g8_link(
+    sock: G8Socket,
+    clock: G8Clock,
+    total: float,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    linking.do_tcp_api_link(
+        "127.0.0.1",
+        1,
+        client_identity=_identity(),
+        access_code="a",
+        passphrase="b",
+        deadline=LinkDeadline.from_duration(total, monotonic=clock.monotonic),
+        cancel_event=cancel_event,
+    )
+
+
+async def _await_link(client: Elke27Client, **kwargs: Any) -> LinkKeys:
+    return await client.async_link(
+        "127.0.0.1",
+        9,
+        access_code="1",
+        passphrase="2",
+        client_identity=IDENTITY_MAP,
+        **kwargs,
+    )
+
+
+def _spy_link_kernel(monkeypatch: pytest.MonkeyPatch, seen: list[float]) -> None:
+    async def _fake(
+        _self: E27Kernel, _p: object, _i: object, _c: object, **kwargs: object
+    ) -> E27LinkKeys:
+        deadline = kwargs["deadline"]
+        assert isinstance(deadline, LinkDeadline)
+        seen.append(deadline.total_timeout_s)
+        return E27LinkKeys("t", "k", "h")
+
+    monkeypatch.setattr(E27Kernel, "link", _fake)
+
+
+@dataclass
+class _LinkCreds:
+    access_code: str = "1"
+    passphrase: str = "2"
 
 
 def test_total_elapsed_never_exceeds_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -900,16 +1041,9 @@ def test_send_transport_error_re_raised_before_expiry() -> None:
 
 
 def test_send_timeout_with_budget_left_stays_transport_error() -> None:
-    clock = VirtualClock()
-    deadline = LinkDeadline.from_duration(5.0, monotonic=clock.monotonic)
-
-    class _SendTimeout(ScriptedLinkSocket):
-        def sendall(self, data: bytes) -> None:
-            del data
-            raise TimeoutError("send slow")
-
-    sock = _SendTimeout(clock=clock)
-    with pytest.raises(linking.E27TransportError):
+    clock = G8Clock()
+    sock = G8Socket(clock=clock, deadline_expiry=5.0, send_raises=TimeoutError("send"))
+    with pytest.raises(E27TransportError) as exc:
         linking.perform_api_link(
             sock=sock,
             client_identity=_identity(),
@@ -917,8 +1051,9 @@ def test_send_timeout_with_budget_left_stays_transport_error() -> None:
             passphrase="b",
             mn_for_hash="m",
             discovery_nonce=b"n",
-            deadline=deadline,
+            deadline=LinkDeadline.from_duration(5.0, monotonic=clock.monotonic),
         )
+    assert not isinstance(exc.value, E27LinkTimeout)
 
 
 def test_send_timeout_reflects_partial_nonce_wait(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1357,3 +1492,321 @@ async def test_async_link_send_timeout_after_expiry_is_link_timeout(
         )
     assert exc.value.phase == "api_link"
     assert len(deadline_holder) == 1
+
+
+def test_every_wait_and_send_within_slice_and_remaining(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = G8Clock()
+    sock = G8Socket(clock=clock, deadline_expiry=2.0, recv_script=[("data", 0.75, G8_HELLO)])
+    with pytest.raises(E27LinkTimeout) as exc:
+        _g8_link(sock, clock, 2.0, monkeypatch)
+    assert exc.value.phase == "api_link"
+    assert clock.now == 2.0
+    assert len(sock.sends) == 1
+    _assert_g8_socket(sock)
+
+
+def test_send_timeout_tracks_remaining_after_partial_nonce(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = G8Clock()
+    sock = G8Socket(clock=clock, deadline_expiry=1.5, recv_script=[("data", 0.75, G8_HELLO)])
+    with pytest.raises(E27LinkTimeout) as exc:
+        _g8_link(sock, clock, 1.5, monkeypatch)
+    assert exc.value.phase == "api_link"
+    assert clock.now == 1.5
+    assert sock.sends[0][0] == 0.75
+    _assert_g8_socket(sock)
+
+
+def test_cancel_set_before_send_skips_sendall() -> None:
+    clock = G8Clock()
+    sock = G8Socket(clock=clock, deadline_expiry=5.0)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(E27TransportError):
+        linking.perform_api_link(
+            sock=sock,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            mn_for_hash="m",
+            discovery_nonce=b"n",
+            deadline=LinkDeadline.from_duration(5.0, monotonic=clock.monotonic),
+            cancel_event=cancel,
+        )
+    assert sock.sends == []
+
+
+def test_cancel_during_api_link_wait_ends_within_one_slice() -> None:
+    clock = G8Clock()
+    cancel = threading.Event()
+    sock = G8Socket(clock=clock, deadline_expiry=10.0, on_first_recv=cancel)
+    with pytest.raises(E27TransportError):
+        linking.perform_api_link(
+            sock=sock,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            mn_for_hash="m",
+            discovery_nonce=b"n",
+            deadline=LinkDeadline.from_duration(10.0, monotonic=clock.monotonic),
+            cancel_event=cancel,
+        )
+    assert clock.now == 1.0
+
+
+def test_cancel_during_connect_poll_ends_within_one_slice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = G8Clock()
+    cancel = threading.Event()
+    sock = G8Socket(clock=clock, deadline_expiry=10.0, connect_errno=errno.EINPROGRESS)
+
+    def _select(
+        _r: object, _w: object, _x: object, timeout: float
+    ) -> tuple[list[object], list[object], list[object]]:
+        cancel.set()
+        clock.now += timeout
+        return [], [], []
+
+    monkeypatch.setattr(linking.select, "select", _select)
+    with pytest.raises(E27TransportError):
+        _g8_link(sock, clock, 10.0, monkeypatch, cancel_event=cancel)
+    assert clock.now == 1.0
+    assert sock.closed is True
+
+
+@pytest.mark.asyncio
+async def test_connect_timeout_error_with_budget_left_is_connection_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = G8Clock()
+    sock = G8Socket(clock=clock, deadline_expiry=1e9, connect_raises=TimeoutError("os timeout"))
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    with pytest.raises(Elke27ConnectionError) as exc:
+        await _await_link(Elke27Client(), total_timeout_s=5.0)
+    assert not isinstance(exc.value, Elke27LinkTimeoutError)
+    assert sock.recv_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_default_total_is_literal_15_on_both_entry_points(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[float] = []
+    _spy_link_kernel(monkeypatch, seen)
+    await _await_link(Elke27Client())
+    await Elke27Client().link({}, _identity(), object())
+    assert seen == [15.0, 15.0]
+
+
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -1.0])
+@pytest.mark.asyncio
+async def test_non_finite_or_negative_total_rejected(
+    monkeypatch: pytest.MonkeyPatch, bad: float
+) -> None:
+    seen: list[float] = []
+    _spy_link_kernel(monkeypatch, seen)
+    with pytest.raises(Elke27InvalidArgument):
+        await _await_link(Elke27Client(), total_timeout_s=bad)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_new_keyword_emits_no_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    _spy_link_kernel(monkeypatch, [])
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await _await_link(Elke27Client(), total_timeout_s=3.0)
+        await _await_link(Elke27Client())
+    assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
+
+
+@pytest.mark.asyncio
+async def test_both_keywords_raise_without_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[float] = []
+    _spy_link_kernel(monkeypatch, seen)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(Elke27InvalidArgument):
+            await _await_link(Elke27Client(), timeout_s=2.0, total_timeout_s=2.0)
+    assert [w for w in caught if issubclass(w.category, DeprecationWarning)] == []
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_result_link_shim_warns_once_and_conflicts(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[float] = []
+    _spy_link_kernel(monkeypatch, seen)
+    client = Elke27Client()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = await client.link({}, _identity(), object(), timeout_s=4.0)
+    assert result.ok is True
+    assert seen == [4.0]
+    assert len([w for w in caught if issubclass(w.category, DeprecationWarning)]) == 1
+    with warnings.catch_warnings(record=True) as caught2:
+        warnings.simplefilter("always")
+        conflict = await client.link({}, _identity(), object(), timeout_s=4.0, total_timeout_s=4.0)
+    assert conflict.ok is False
+    assert seen == [4.0]
+    assert [w for w in caught2 if issubclass(w.category, DeprecationWarning)] == []
+
+
+@pytest.mark.asyncio
+async def test_link_timeout_error_is_caught_as_elke27_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _expire(
+        _self: E27Kernel, _p: object, _i: object, _c: object, **_kw: object
+    ) -> E27LinkKeys:
+        raise E27LinkTimeout(phase="api_link", total_timeout_s=2.0, api_link_sent=True)
+
+    monkeypatch.setattr(E27Kernel, "link", _expire)
+    with pytest.raises(Elke27TimeoutError) as exc:
+        await _await_link(Elke27Client(), total_timeout_s=2.0)
+    assert isinstance(exc.value, Elke27LinkTimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_connect_expiry_maps_on_both_public_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _make() -> G8Socket:
+        return G8Socket(clock=G8Clock(), deadline_expiry=0.0, connect_errno=errno.EINPROGRESS)
+
+    def _select(
+        _r: object, _w: object, _x: object, timeout: float
+    ) -> tuple[list[object], list[object], list[object]]:
+        threading.Event().wait(timeout)
+        return [], [], []
+
+    monkeypatch.setattr(linking.select, "select", _select)
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: _make())
+    with pytest.raises(Elke27LinkTimeoutError) as exc:
+        await _await_link(Elke27Client(), total_timeout_s=0.25)
+    assert exc.value.phase == "connect"
+    result = await Elke27Client().link(
+        {"host": "127.0.0.1", "port": 9},
+        _identity(),
+        _LinkCreds(),
+        total_timeout_s=0.25,
+    )
+    assert result.ok is False
+    assert isinstance(result.error, E27LinkTimeout)
+    assert result.error.phase == "connect"
+
+
+class _HungRecvSocket(ScriptedLinkSocket):
+    def __init__(self, *, replies: list[bytes], release: threading.Event) -> None:
+        super().__init__(clock=VirtualClock())
+        self._replies = list(replies)
+        self._release = release
+
+    def recv(self, _n: int) -> bytes:
+        if self._replies:
+            return self._replies.pop(0)
+        self._release.wait(5.0)
+        raise TimeoutError
+
+
+async def _link_until_backstop(
+    monkeypatch: pytest.MonkeyPatch, replies: list[bytes]
+) -> E27LinkTimeout:
+    release = threading.Event()
+    sock = _HungRecvSocket(replies=replies, release=release)
+    monkeypatch.setattr(link_deadline, "LINK_WAIT_SLICE_S", 0.1)
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    try:
+        with pytest.raises(E27LinkTimeout) as exc:
+            await E27Kernel().link(
+                {"host": "127.0.0.1", "port": 1},
+                _identity(),
+                _LinkCreds(),
+                deadline=LinkDeadline.from_duration(0.2),
+            )
+    finally:
+        release.set()
+    return exc.value
+
+
+@pytest.mark.asyncio
+async def test_backstop_reports_discovery_when_worker_hangs_in_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    err = await _link_until_backstop(monkeypatch, [])
+    assert err.phase == "discovery"
+    assert err.api_link_sent is False
+
+
+@pytest.mark.asyncio
+async def test_backstop_reports_api_link_sent_when_worker_hangs_awaiting_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    err = await _link_until_backstop(monkeypatch, [HELLO])
+    assert err.phase == "api_link"
+    assert err.api_link_sent is True
+    assert "no API_LINK reply" in str(err)
+
+
+def test_next_wait_reads_clock_once_and_returns_remaining_from_that_read() -> None:
+    reads: list[float] = []
+
+    def _stepping() -> float:
+        value = 0.3 * len(reads)
+        reads.append(value)
+        return value
+
+    deadline = LinkDeadline(total_timeout_s=1.0, expiry=1.0, _monotonic=_stepping)
+    reads.clear()
+    wait = deadline.next_wait("connect")
+    assert len(reads) == 1
+    assert wait == pytest.approx(1.0)
+
+
+def test_do_tcp_api_link_at_exact_expiry_skips_connect_ex(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(1.0, monotonic=clock.monotonic)
+    clock.advance(1.0)
+    calls: list[str] = []
+
+    class _AtExpirySock(ScriptedLinkSocket):
+        def connect_ex(self, _address: object) -> int:
+            calls.append("connect_ex")
+            return 0
+
+    sock = _AtExpirySock(clock=clock, connect_errno=0)
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    with pytest.raises(E27LinkTimeout) as exc:
+        linking.do_tcp_api_link(
+            "127.0.0.1",
+            1,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            deadline=deadline,
+        )
+    assert exc.value.phase == "connect"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_result_link_deprecation_points_at_caller(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        linking,
+        "do_tcp_api_link",
+        lambda *_a, **_k: E27LinkKeys("a", "b", "c"),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await Elke27Client().link(
+            {"host": "127.0.0.1", "port": 1},
+            _identity(),
+            _LinkCreds(),
+            timeout_s=9.0,
+        )
+    dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 1
+    assert dep[0].filename.endswith("test_async_link_deadline.py")
+    lines, start = inspect.getsourcelines(test_result_link_deprecation_points_at_caller)
+    await_line = start + next(
+        i for i, line in enumerate(lines) if "await Elke27Client().link" in line
+    )
+    timeout_line = start + next(i for i, line in enumerate(lines) if "timeout_s=9.0" in line)
+    assert await_line <= dep[0].lineno <= timeout_line

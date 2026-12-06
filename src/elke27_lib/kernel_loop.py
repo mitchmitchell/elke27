@@ -638,8 +638,9 @@ class E27Kernel:
         progress: LinkProgress,
     ) -> linking.E27LinkKeys:
         outer_s = deadline.remaining_s() + link_deadline.LINK_WAIT_SLICE_S
+        backstop = asyncio.timeout(outer_s)
         try:
-            async with asyncio.timeout(outer_s):
+            async with backstop:
                 return await asyncio.to_thread(
                     linking.do_tcp_api_link,
                     host,
@@ -652,6 +653,8 @@ class E27Kernel:
                     progress=progress,
                 )
         except TimeoutError:
+            if not backstop.expired():
+                raise
             cancel_event.set()
             raise E27LinkTimeout(
                 phase=progress.phase,
