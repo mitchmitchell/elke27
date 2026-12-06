@@ -108,6 +108,83 @@ async def test_outbound_queue_throttle_idle_does_not_bank_burst(
     _assert_spaced(deltas, 4)
 
 
+def _item(seq: int, enqueued_at: float) -> OutboundItem:
+    """A normal-priority request frame for the throttle tests."""
+    return OutboundItem(
+        payload=b"x",
+        seq=seq,
+        kind="request",
+        priority=OutboundPriority.NORMAL,
+        enqueued_at=enqueued_at,
+    )
+
+
+@virtual_time
+async def test_throttle_refills_after_a_throttled_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a throttled wait, a long idle gap refills the bucket so the next frame goes at once.
+
+    The refill after the wait must be stamped on the loop clock: a frame released at
+    once after 0.3 s idle, then one exactly ``INTERVAL_S`` later, pins both the refill
+    time and the ``max_burst`` cap.
+    """
+    monkeypatch.setattr(asyncio, "to_thread", _to_thread_inline)
+    loop = asyncio.get_running_loop()
+    clock = virtual_clock()
+    times: list[float] = []
+    queue = OutboundQueue(
+        loop=loop,
+        send_fn=lambda _payload: times.append(clock.now),
+        min_interval_s=INTERVAL_S,
+        max_burst=1,
+    )
+    queue.start()
+    try:
+        queue.enqueue(_item(1, clock.now))
+        queue.enqueue(_item(2, clock.now))
+        await elapse(0.3)
+        assert len(times) == 2
+        enqueued_at = clock.now
+        queue.enqueue(_item(3, enqueued_at))
+        await elapse(0.001)
+        assert times[2:] == [enqueued_at]
+        queue.enqueue(_item(4, clock.now))
+        await elapse(0.3)
+        assert times[3] - times[2] == pytest.approx(INTERVAL_S, abs=1e-9)
+    finally:
+        queue.stop()
+
+
+@virtual_time
+async def test_throttle_burst_two_sends_two_at_once_then_spaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``max_burst=2`` allows two immediate sends, then one per interval."""
+    monkeypatch.setattr(asyncio, "to_thread", _to_thread_inline)
+    loop = asyncio.get_running_loop()
+    clock = virtual_clock()
+    times: list[float] = []
+    queue = OutboundQueue(
+        loop=loop,
+        send_fn=lambda _payload: times.append(clock.now),
+        min_interval_s=INTERVAL_S,
+        max_burst=2,
+    )
+    queue.start()
+    start = clock.now
+    try:
+        for seq in range(4):
+            queue.enqueue(_item(seq, start))
+        await elapse(0.5)
+    finally:
+        queue.stop()
+    assert times == [
+        pytest.approx(start, abs=1e-9),
+        pytest.approx(start, abs=1e-9),
+        pytest.approx(start + INTERVAL_S, abs=1e-9),
+        pytest.approx(start + 2 * INTERVAL_S, abs=1e-9),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_outbound_queue_priority() -> None:
     loop = asyncio.get_running_loop()
