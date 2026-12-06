@@ -68,5 +68,11 @@ class LinkDeadline:
         return min(LINK_WAIT_SLICE_S, remaining)
 
 
+@dataclass
+class LinkProgress:
+    phase: str = "connect"
+    api_link_sent: bool = False
+
+
 def link_total_timeout_s_is_valid(value: float) -> bool:
     return math.isfinite(value) and value > 0.0

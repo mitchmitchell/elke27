@@ -82,13 +82,46 @@ from .events import (
     stamp_event,
 )
 from .handlers.area import clear_all_area_exit_delay_pending
-from .link_deadline import LinkDeadline
+from .link_deadline import LINK_WAIT_SLICE_S, LinkDeadline, LinkProgress
 from .outbound_loop import OutboundPriority
 from .pending_loop import PendingResponseManager, consume_outcome
 from .redact import redact_for_diagnostics
 from .states import PanelState
 
 RequestBuilder = Callable[..., Mapping[str, Any] | bool]  # returns payload dict or flag
+
+
+class _LinkThreadKeyboardInterrupt:
+    __slots__ = ()
+
+
+_LINK_THREAD_KEYBOARD_INTERRUPT = _LinkThreadKeyboardInterrupt()
+
+
+def _run_do_tcp_api_link_in_thread(
+    host: str,
+    port: int,
+    *,
+    client_identity: linking.E27Identity,
+    access_code: str,
+    passphrase: str,
+    deadline: LinkDeadline,
+    cancel_event: threading.Event,
+    progress: LinkProgress,
+) -> linking.E27LinkKeys | _LinkThreadKeyboardInterrupt:
+    try:
+        return linking.do_tcp_api_link(
+            host,
+            port,
+            client_identity=client_identity,
+            access_code=access_code,
+            passphrase=passphrase,
+            deadline=deadline,
+            cancel_event=cancel_event,
+            progress=progress,
+        )
+    except KeyboardInterrupt:
+        return _LINK_THREAD_KEYBOARD_INTERRUPT
 
 
 # Session setup failures where the panel refused HELLO; hello.py logs them at
@@ -625,6 +658,43 @@ class E27Kernel:
 
         return DiscoverResult(panels=out)
 
+    @staticmethod
+    async def _await_tcp_api_link_in_thread(
+        *,
+        host: str,
+        port: int,
+        client_identity: linking.E27Identity,
+        access_code: str,
+        passphrase: str,
+        deadline: LinkDeadline,
+        cancel_event: threading.Event,
+        progress: LinkProgress,
+    ) -> linking.E27LinkKeys:
+        outer_s = deadline.remaining_s() + LINK_WAIT_SLICE_S
+        try:
+            async with asyncio.timeout(outer_s):
+                result = await asyncio.to_thread(
+                    _run_do_tcp_api_link_in_thread,
+                    host,
+                    port,
+                    client_identity=client_identity,
+                    access_code=access_code,
+                    passphrase=passphrase,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    progress=progress,
+                )
+        except TimeoutError:
+            cancel_event.set()
+            raise E27LinkTimeout(
+                phase=progress.phase,
+                total_timeout_s=deadline.total_timeout_s,
+                api_link_sent=progress.api_link_sent,
+            ) from None
+        if isinstance(result, _LinkThreadKeyboardInterrupt):
+            raise KeyboardInterrupt()
+        return result
+
     async def link(
         self,
         panel: discovery.E27System | dict[str, Any],
@@ -657,32 +727,23 @@ class E27Kernel:
             raise KernelError("link(): credentials.passphrase (string) is required.")
 
         cancel_event = threading.Event()
-        budget = deadline.remaining_s()
-        if budget <= 0.0:
-            deadline.raise_if_expired("connect", api_link_sent=False)
+        progress = LinkProgress()
         try:
-            link_keys = await asyncio.wait_for(
-                asyncio.to_thread(
-                    linking.do_tcp_api_link,
-                    host,
-                    port,
-                    client_identity=client_identity,
-                    access_code=access_code,
-                    passphrase=passphrase,
-                    deadline=deadline,
-                    cancel_event=cancel_event,
-                ),
-                timeout=budget,
+            link_keys = await self._await_tcp_api_link_in_thread(
+                host=host,
+                port=port,
+                client_identity=client_identity,
+                access_code=access_code,
+                passphrase=passphrase,
+                deadline=deadline,
+                cancel_event=cancel_event,
+                progress=progress,
             )
         except asyncio.CancelledError:
             cancel_event.set()
             raise
-        except TimeoutError:
-            cancel_event.set()
-            raise E27LinkTimeout(
-                phase="connect",
-                total_timeout_s=deadline.total_timeout_s,
-            ) from None
+        except E27LinkTimeout:
+            raise
         except (E27Error, OSError, RuntimeError, ValueError) as e:
             raise KernelError(f"Linking failed for {host}:{port}: {e}") from e
 

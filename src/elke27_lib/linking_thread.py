@@ -21,7 +21,7 @@ from .errors import (
     E27TransportError,
 )
 from .framing_loop import DeframeState, deframe_feed
-from .link_deadline import LinkDeadline
+from .link_deadline import LinkDeadline, LinkProgress
 from .presentation_loop import decrypt_api_link_response
 
 LOG = logging.getLogger(__name__)
@@ -167,6 +167,19 @@ def _abort_if_cancelled(cancel_event: threading.Event | None, *, phase: str) -> 
             "Link cancelled.",
             context=E27ErrorContext(phase=phase),
         )
+
+
+def _note_link_progress(
+    progress: LinkProgress | None,
+    phase: str,
+    *,
+    api_link_sent: bool | None = None,
+) -> None:
+    if progress is None:
+        return
+    progress.phase = phase
+    if api_link_sent is not None:
+        progress.api_link_sent = api_link_sent
 
 
 def _poll_tcp_connect(
@@ -385,6 +398,7 @@ def perform_api_link(
     seq: int = 110,
     deadline: LinkDeadline,
     cancel_event: threading.Event | None = None,
+    progress: LinkProgress | None = None,
 ) -> E27LinkKeys:
     """
     Provisioning exchange (connect, discovery, and API_LINK share one ``deadline``):
@@ -416,10 +430,12 @@ def perform_api_link(
     sock.settimeout(deadline.next_wait("api_link", api_link_sent=False))
     try:
         send_unframed_json(sock, req)
-    except E27TransportError:
-        if deadline.expired():
+    except E27TransportError as e:
+        if deadline.expired() and isinstance(e.__cause__, TimeoutError):
             deadline.raise_if_expired("api_link", api_link_sent=False)
         raise
+
+    _note_link_progress(progress, "api_link", api_link_sent=True)
 
     state = DeframeState()
     frame_no_crc: bytes | None = None
@@ -584,19 +600,17 @@ def do_tcp_api_link(
     passphrase: str,
     deadline: LinkDeadline,
     cancel_event: threading.Event | None = None,
+    progress: LinkProgress | None = None,
 ) -> E27LinkKeys:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        if deadline.expired():
-            deadline.raise_if_expired("connect")
+        _note_link_progress(progress, "connect")
         _abort_if_cancelled(cancel_event, phase="connect")
         _poll_tcp_connect(sock, (host, port), deadline, cancel_event)
-        if deadline.expired():
-            deadline.raise_if_expired("discovery")
+        _note_link_progress(progress, "discovery")
         _abort_if_cancelled(cancel_event, phase="discovery")
         nonce = wait_for_discovery_nonce(sock, deadline=deadline, cancel_event=cancel_event)
-        if deadline.expired():
-            deadline.raise_if_expired("api_link", api_link_sent=False)
+        _note_link_progress(progress, "api_link")
         _abort_if_cancelled(cancel_event, phase="api_link")
         nonce_bytes = nonce.encode("utf-8")
         return perform_api_link(
@@ -609,6 +623,7 @@ def do_tcp_api_link(
             seq=110,
             deadline=deadline,
             cancel_event=cancel_event,
+            progress=progress,
         )
     finally:
         with contextlib.suppress(OSError):

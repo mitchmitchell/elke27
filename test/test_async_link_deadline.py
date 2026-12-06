@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import errno
+import inspect
 import socket
 import threading
 import warnings
@@ -23,6 +24,7 @@ from elke27_lib.errors import (
     E27AuthFailed,
     E27LinkTimeout,
     E27ProvisioningTimeout,
+    E27TransportError,
     InvalidCredentials,
     link_timeout_message,
 )
@@ -572,6 +574,35 @@ async def test_async_link_cancelled_error_not_swallowed(
     assert sock.closed is True
 
 
+def test_connect_poll_aborts_when_cancelled_between_selects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock()
+    deadline = LinkDeadline.from_duration(5.0, monotonic=clock.monotonic)
+    cancel = threading.Event()
+    sock = ScriptedLinkSocket(clock=clock, connect_errno=errno.EINPROGRESS)
+
+    def _select(
+        _r: list[object], _w: list[object], _x: list[object], timeout: float
+    ) -> tuple[list[object], list[object], list[object]]:
+        clock.advance(timeout)
+        cancel.set()
+        return [], [], []
+
+    monkeypatch.setattr(linking.socket, "socket", lambda *_a, **_k: sock)
+    monkeypatch.setattr(linking.select, "select", _select)
+    with pytest.raises(E27TransportError, match="cancelled"):
+        linking.do_tcp_api_link(
+            "127.0.0.1",
+            1,
+            client_identity=_identity(),
+            access_code="a",
+            passphrase="b",
+            deadline=deadline,
+            cancel_event=cancel,
+        )
+
+
 @pytest.mark.asyncio
 async def test_async_link_cancel_during_connect(monkeypatch: pytest.MonkeyPatch) -> None:
     clock = VirtualClock()
@@ -744,6 +775,33 @@ async def test_result_link_shim_warns_conflict_and_validates(
     invalid = await client.link({}, _identity(), object(), total_timeout_s=0.0)
     assert not invalid.ok
     assert called == []
+
+
+@pytest.mark.asyncio
+async def test_async_link_deprecation_stacklevel(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        linking,
+        "do_tcp_api_link",
+        lambda *_a, **_k: E27LinkKeys("a", "b", "c"),
+    )
+    client = Elke27Client()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        await client.async_link(
+            "1.2.3.4",
+            2101,
+            access_code="1",
+            passphrase="2",
+            client_identity={"mn": "222", "sn": "00000001"},
+            timeout_s=9.0,
+        )
+    dep = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert len(dep) == 1
+    assert dep[0].filename.endswith("test_async_link_deadline.py")
+    lines, start = inspect.getsourcelines(test_async_link_deprecation_stacklevel)
+    await_line = start + next(i for i, line in enumerate(lines) if "await client.async_link" in line)
+    timeout_line = start + next(i for i, line in enumerate(lines) if "timeout_s=9.0" in line)
+    assert await_line <= dep[0].lineno <= timeout_line
 
 
 @pytest.mark.asyncio
@@ -1054,6 +1112,8 @@ def test_send_timeout_after_expiry_maps_link_timeout() -> None:
             deadline=deadline,
         )
     assert exc.value.phase == "api_link"
+    assert exc.value.api_link_sent is False
+    assert "before sending API_LINK" in str(exc.value)
     assert all(0 < t <= 1.0 for t in sock.timeouts)
 
 
@@ -1081,12 +1141,16 @@ async def test_kernel_link_raises_when_deadline_already_expired() -> None:
 async def test_async_link_honors_deadline_when_executor_saturated(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from elke27_lib import link_deadline as link_deadline_mod
+
+    monkeypatch.setattr(link_deadline_mod, "LINK_WAIT_SLICE_S", 0.05)
+
     def block_link(_host: object, _port: object, **kwargs: object) -> E27LinkKeys:
-        deadline = kwargs["deadline"]
-        assert isinstance(deadline, LinkDeadline)
         cancel = kwargs.get("cancel_event")
         if isinstance(cancel, threading.Event):
-            cancel.wait(2.0)
+            cancel.wait(5.0)
+        deadline = kwargs["deadline"]
+        assert isinstance(deadline, LinkDeadline)
         raise E27LinkTimeout(
             phase="connect",
             total_timeout_s=deadline.total_timeout_s,
@@ -1103,7 +1167,7 @@ async def test_async_link_honors_deadline_when_executor_saturated(
 
     def occupy() -> None:
         blocker_started.set()
-        hold.wait(60.0)
+        hold.wait(5.0)
 
     executor.submit(occupy)
     await asyncio.to_thread(blocker_started.wait, 2.0)
@@ -1116,10 +1180,10 @@ async def test_async_link_honors_deadline_when_executor_saturated(
                 access_code="1",
                 passphrase="2",
                 client_identity={"mn": "222", "sn": "00000001"},
-                total_timeout_s=0.25,
+                total_timeout_s=0.05,
             )
         assert exc.value.phase == "connect"
-        assert exc.value.total_timeout_s == pytest.approx(0.25)
+        assert exc.value.total_timeout_s == pytest.approx(0.05)
     finally:
         hold.set()
         executor.shutdown(wait=True, cancel_futures=True)
