@@ -38,6 +38,7 @@ from collections.abc import (
 )
 from dataclasses import asdict, dataclass
 from dataclasses import field as dc_field
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime
 
 _QueueEmpty = __import__("queue").Empty
@@ -219,6 +220,7 @@ from .types import (
     LinkKeys,
     OutputDefinition,
     PanelInfo,
+    PanelInventory,
     PanelSnapshot,
     TableInfo,
     ZoneDefinition,
@@ -593,6 +595,7 @@ class Elke27Client:
         self._dispatch_listener_remove: Callable[[], None] | None = None
         self._now_monotonic: Callable[[], float] = now_monotonic or time.monotonic
         self._snapshot: PanelSnapshot = PanelSnapshot.empty()
+        self._inventory_stamp: PanelInventory | None = None
         self._snapshot_version: int = 0
         self._stale_area_ids: set[int] = set()
         self._stale_zone_ids: set[int] = set()
@@ -1452,8 +1455,43 @@ class Elke27Client:
             stale=stale_flag,
             stale_area_ids=stale_area_ids,
             stale_zone_ids=stale_zone_ids,
+            inventory=self._stamp_inventory(),
         )
         self._maybe_set_ready()
+
+    def _restamp_inventory(self) -> None:
+        if self._snapshot.inventory is not None:
+            self._replace_snapshot()
+
+    def _stamp_inventory(self) -> PanelInventory | None:
+        if not self.is_ready:
+            self._inventory_stamp = None
+            return None
+        inv = self._kernel.state.inventory
+        prior = self._inventory_stamp
+        fixed = (
+            prior
+            if prior is not None
+            else PanelInventory(
+                areas=frozenset(inv.configured_areas),
+                zones=frozenset(inv.configured_zones),
+                outputs=frozenset(inv.configured_outputs),
+            )
+        )
+        self._inventory_stamp = dc_replace(
+            fixed,
+            lights=_stamp_domain(
+                fixed.lights, inv.configured_lights, inv.configured_lights_complete
+            ),
+            barriers=_stamp_domain(
+                fixed.barriers, inv.configured_barriers, inv.configured_barriers_complete
+            ),
+            locks=_stamp_domain(fixed.locks, inv.configured_locks, inv.configured_locks_complete),
+            thermostats=_stamp_domain(
+                fixed.thermostats, inv.configured_tstats, inv.configured_tstats_complete
+            ),
+        )
+        return self._inventory_stamp
 
     def _mark_area_stale(self, area_id: int) -> None:
         if area_id in self._stale_area_ids:
@@ -1498,6 +1536,9 @@ class Elke27Client:
 
     def _maybe_set_ready(self) -> None:
         if self.is_ready and not self._ready_event.is_set():
+            if self._snapshot.inventory is None:
+                self._replace_snapshot()
+                return
             self._ready_event.set()
 
     def _reset_ready_event(self) -> None:
@@ -2120,21 +2161,25 @@ class Elke27Client:
             self._request_initial_statuses(
                 "light", set(self._kernel.state.inventory.configured_lights)
             )
+            self._restamp_inventory()
         elif isinstance(evt, BarrierConfiguredInventoryReady):
             self._queue_bootstrap_attribs("barrier")
             self._request_initial_statuses(
                 "barrier", set(self._kernel.state.inventory.configured_barriers)
             )
+            self._restamp_inventory()
         elif isinstance(evt, LockConfiguredInventoryReady):
             self._queue_bootstrap_attribs("lock")
             self._request_initial_statuses(
                 "lock", set(self._kernel.state.inventory.configured_locks)
             )
+            self._restamp_inventory()
         elif isinstance(evt, TstatConfiguredInventoryReady):
             self._queue_bootstrap_attribs("tstat")
             self._request_initial_statuses(
                 "tstat", set(self._kernel.state.inventory.configured_tstats)
             )
+            self._restamp_inventory()
         elif isinstance(evt, UserConfiguredInventoryReady):
             self._queue_bootstrap_attribs("user")
         elif isinstance(evt, KeypadConfiguredInventoryReady):
@@ -4317,6 +4362,14 @@ def _resolve_zone_definition(state: Any, value: Any) -> str | None:
             if definition is not None:
                 return str(definition)
     return None
+
+
+def _stamp_domain(
+    prior: frozenset[int] | None, configured: set[int], complete: bool
+) -> frozenset[int] | None:
+    if prior is not None:
+        return prior
+    return frozenset(configured) if complete else None
 
 
 def _merge_output_status_strings(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:

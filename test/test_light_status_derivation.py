@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 
+from elke27_lib import session_thread as session_mod
 from elke27_lib.client import Elke27Client
 from elke27_lib.dispatcher_loop import DispatchContext
 from elke27_lib.events import LightStatusUpdated
@@ -89,6 +90,8 @@ def test_explicit_status_and_state_override_level() -> None:
 
 
 class _FakeSession:
+    state = session_mod.SessionState.ACTIVE
+
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
 
