@@ -478,7 +478,7 @@ PRIVATE_ACCESS_CEILING: dict[str, int] = {
     "test/test_live_e27_keepalive.py": 9,
     "test/test_live_e27_users_download.py": 4,
     "test/test_outbound.py": 16,
-    "test/test_outbound_queue.py": 3,
+    "test/test_outbound_queue.py": 2,
     "test/test_panel_errors_ready_night.py": 13,
     "test/test_panel_version_info.py": 17,
     "test/test_presentation_errors.py": 10,
