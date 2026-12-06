@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from elke27_lib.kernel_loop import (
     KernelMissingContextError,
     RequestRegistry,
 )
+from elke27_lib.link_deadline import LinkDeadline
 from test.helpers.keepalive_link import until
 
 
@@ -31,9 +33,25 @@ class _FakeSocket:
         self.timeout: float | None = None
         self.connected = False
         self.closed = False
+        self._blocking = True
 
     def settimeout(self, value: float) -> None:
         self.timeout = value
+
+    def getblocking(self) -> bool:
+        return self._blocking
+
+    def setblocking(self, value: bool) -> None:
+        self._blocking = value
+
+    def connect_ex(self, _addr: object) -> int:
+        self.connected = True
+        return 0
+
+    def getsockopt(self, _level: int, optname: int) -> int:
+        if optname == socket.SO_ERROR:
+            return 0
+        raise OSError("unexpected getsockopt")
 
     def connect(self, _addr) -> None:
         self.connected = True
@@ -189,31 +207,37 @@ async def test_link_validation_and_success(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(asyncio, "to_thread", _to_thread)
 
-    keys = await kernel.link(panel, _identity(), _Creds(), timeout_s=0.01)
+    keys = await kernel.link(
+        panel, _identity(), _Creds(), deadline=LinkDeadline.from_duration(0.01)
+    )
     assert keys.linkkey_hex == "bb"
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), None, timeout_s=0.01)
+        await kernel.link(panel, _identity(), None, deadline=LinkDeadline.from_duration(0.01))
 
     class _BadCreds:
         access_code = ""
         passphrase = "x"
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _BadCreds(), timeout_s=0.01)
+        await kernel.link(
+            panel, _identity(), _BadCreds(), deadline=LinkDeadline.from_duration(0.01)
+        )
 
     class _BadCreds2:
         access_code = "1"
         passphrase = ""
 
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _BadCreds2(), timeout_s=0.01)
+        await kernel.link(
+            panel, _identity(), _BadCreds2(), deadline=LinkDeadline.from_duration(0.01)
+        )
 
     monkeypatch.setattr(
         linking, "perform_api_link", lambda **_k: (_ for _ in ()).throw(E27Error("no"))
     )
     with pytest.raises(KernelError):
-        await kernel.link(panel, _identity(), _Creds(), timeout_s=0.01)
+        await kernel.link(panel, _identity(), _Creds(), deadline=LinkDeadline.from_duration(0.01))
 
 
 @pytest.mark.asyncio

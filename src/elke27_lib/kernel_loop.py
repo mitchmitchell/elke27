@@ -47,7 +47,7 @@ _CONNECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
 )
 _P = ParamSpec("_P")
 
-from . import discovery
+from . import discovery, link_deadline
 from . import linking_thread as linking
 from . import session_thread as session_mod
 from .dispatcher_loop import (
@@ -65,6 +65,7 @@ from .errors import (
     E27HelloLinkRequired,
     E27HelloNoSession,
     E27HelloRejected,
+    E27LinkTimeout,
     E27Timeout,
 )
 from .events import (
@@ -81,6 +82,7 @@ from .events import (
     stamp_event,
 )
 from .handlers.area import clear_all_area_exit_delay_pending
+from .link_deadline import LinkDeadline, LinkProgress
 from .outbound_loop import OutboundPriority
 from .pending_loop import PendingResponseManager, consume_outcome
 from .redact import redact_for_diagnostics
@@ -623,13 +625,50 @@ class E27Kernel:
 
         return DiscoverResult(panels=out)
 
+    @staticmethod
+    async def _await_tcp_api_link_in_thread(
+        *,
+        host: str,
+        port: int,
+        client_identity: linking.E27Identity,
+        access_code: str,
+        passphrase: str,
+        deadline: LinkDeadline,
+        cancel_event: threading.Event,
+        progress: LinkProgress,
+    ) -> linking.E27LinkKeys:
+        outer_s = deadline.remaining_s() + link_deadline.LINK_WAIT_SLICE_S
+        backstop = asyncio.timeout(outer_s)
+        try:
+            async with backstop:
+                return await asyncio.to_thread(
+                    linking.do_tcp_api_link,
+                    host,
+                    port,
+                    client_identity=client_identity,
+                    access_code=access_code,
+                    passphrase=passphrase,
+                    deadline=deadline,
+                    cancel_event=cancel_event,
+                    progress=progress,
+                )
+        except TimeoutError:
+            if not backstop.expired():
+                raise
+            cancel_event.set()
+            raise E27LinkTimeout(
+                phase=progress.phase,
+                total_timeout_s=deadline.total_timeout_s,
+                api_link_sent=progress.api_link_sent,
+            ) from None
+
     async def link(
         self,
         panel: discovery.E27System | dict[str, Any],
         client_identity: linking.E27Identity,
         credentials: Any,
         *,
-        timeout_s: float = 10.0,
+        deadline: LinkDeadline,
     ) -> linking.E27LinkKeys:
         """
         E27Kernel.link accepts one element of the list returned by E27Kernel.discover plus
@@ -654,16 +693,25 @@ class E27Kernel:
         if not isinstance(passphrase, str) or not passphrase:
             raise KernelError("link(): credentials.passphrase (string) is required.")
 
+        deadline.raise_if_expired("connect")
+        cancel_event = threading.Event()
+        progress = LinkProgress()
         try:
-            link_keys = await asyncio.to_thread(
-                linking.do_tcp_api_link,
-                host,
-                port,
+            link_keys = await self._await_tcp_api_link_in_thread(
+                host=host,
+                port=port,
                 client_identity=client_identity,
                 access_code=access_code,
                 passphrase=passphrase,
-                timeout_s=float(timeout_s),
+                deadline=deadline,
+                cancel_event=cancel_event,
+                progress=progress,
             )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+        except E27LinkTimeout:
+            raise
         except (E27Error, OSError, RuntimeError, ValueError) as e:
             raise KernelError(f"Linking failed for {host}:{port}: {e}") from e
 

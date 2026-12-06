@@ -38,7 +38,7 @@ COMMENT_CEILING: dict[str, int] = {
     "src/elke27_lib/generators/zone.py": 1,
     "src/elke27_lib/hello_thread.py": 20,
     "src/elke27_lib/kernel_loop.py": 66,
-    "src/elke27_lib/linking_thread.py": 34,
+    "src/elke27_lib/linking_thread.py": 19,
     "src/elke27_lib/outbound_loop.py": 3,
     "src/elke27_lib/presentation_loop.py": 15,
     "src/elke27_lib/provisioning.py": 3,
