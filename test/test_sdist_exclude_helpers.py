@@ -92,3 +92,17 @@ def test_expected_exclude_lists_manifest_importers_and_repo_only_modules(tmp_pat
         "test/test_b.py",
         "test/test_repo_only_git.py",
     }
+
+
+def test_repo_tool_runners_include_nested_helpers_and_non_test_modules(tmp_path: Path) -> None:
+    """A ratchet runner in a helper or sub-package is still found, so it cannot hide from the guard."""
+    _write(tmp_path, "test/helpers/git_tools.py", "run(['devtools/ratchet.py'])\n")
+    _write(tmp_path, "test/sub/test_nested.py", "run(['devtools/ratchet.py'])\n")
+    _write(tmp_path, "test/conftest.py", "run(['devtools/ratchet.py'])\n")
+    _write(tmp_path, "test/test_top.py", "import os\n")
+
+    assert repo_tool_runners(tmp_path) == {
+        "test/helpers/git_tools.py",
+        "test/sub/test_nested.py",
+        "test/conftest.py",
+    }
