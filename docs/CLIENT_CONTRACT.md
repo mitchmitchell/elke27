@@ -138,9 +138,10 @@ a breaking change.
   `lights`, `barriers`, `locks` and `thermostats` are `None` until that domain's
   configured list completes, then fixed for the session; `None` means unknown, not
   empty. A partial paged reply never produces an inventory, because READY waits for
-  the complete areas, zones and outputs. The inventory is not updated by a mid-session
-  configuration refresh: `areas`, `zones` and `outputs` are current as of the
-  session's READY, and each optional domain as of when its configured list completed.
+  the complete areas, zones and outputs. A mid-session configuration refresh does not
+  change ids that are already set: `areas`, `zones` and `outputs` are fixed as of the
+  session's READY, and each optional domain as of when its configured list first
+  completed (which can be through a mid-session refresh).
 - If the panel requires authorization (error_code `11008`), inventory may be unavailable until authenticated.
 - Optional events: `area_configured_inventory_ready` / `zone_configured_inventory_ready` signal completion.
 - After inventory completes, the library issues per-id `get_attribs` requests to populate `name`.
