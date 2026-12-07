@@ -139,7 +139,8 @@ a breaking change.
   configured list completes, then fixed for the session; `None` means unknown, not
   empty. A partial paged reply never produces an inventory, because READY waits for
   the complete areas, zones and outputs. The inventory is not updated by a mid-session
-  configuration refresh; it is current as of the session's READY.
+  configuration refresh: `areas`, `zones` and `outputs` are current as of the
+  session's READY, and each optional domain as of when its configured list completed.
 - If the panel requires authorization (error_code `11008`), inventory may be unavailable until authenticated.
 - Optional events: `area_configured_inventory_ready` / `zone_configured_inventory_ready` signal completion.
 - After inventory completes, the library issues per-id `get_attribs` requests to populate `name`.

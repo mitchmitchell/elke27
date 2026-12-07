@@ -161,11 +161,11 @@
     that were only asked about. ``lights``, ``barriers``, ``locks`` and
     ``thermostats`` are ``None`` when that domain's configured list has not completed
     (READY does not wait for them); they join the inventory when it completes and
-    are never an empty guess. The inventory does not change during a session, so a
-    configuration refresh is seen on the next session. Why: an id missing from the
-    panel's configured list (an unused zone) was indistinguishable from a dropped
-    link, so its entity stayed ``unavailable`` after a reconnect. Additive; nothing
-    existing changes.
+    are never an empty guess. Once a domain's ids are set, they do not change for the
+    rest of the session, so a configuration refresh is seen on the next session.
+    Why: an id missing from the panel's configured list (an unused zone) was
+    indistinguishable from a dropped link, so its entity stayed ``unavailable`` after
+    a reconnect. Additive; nothing existing changes.
 
   Area Delay, Arm Night Stay Instant, Status Read Publication (0.6.0, 2026-11-17)
 
