@@ -1,15 +1,16 @@
-  Unreleased
+  Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-06)
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
     overall budget across TCP connect, discovery nonce, and API_LINK (default 15 s,
-    ``DEFAULT_LINK_TOTAL_TIMEOUT_S``). Expiry raises ``Elke27LinkTimeoutError``
-    (subclass of ``Elke27TimeoutError``) with ``phase`` and ``total_timeout_s``.
-    API_LINK silence no longer maps to ``Elke27AuthError``. ``Result``-style ``link()``
-    silence returns ``E27LinkTimeout`` in ``Result.error`` instead of
-    ``InvalidCredentials``. ``async_link(timeout_s=...)`` is deprecated (warns once per
-    call; treated as the total). Removal tracked in issue #216. Passing both timeout
-    keywords raises ``Elke27InvalidArgument``.
-  - Keepalive miss budget (#149, HACS-Elk-E27 #172): after a missed
+    ``DEFAULT_LINK_TOTAL_TIMEOUT_S`` in ``elke27_lib.link_deadline``). Expiry
+    raises ``Elke27LinkTimeoutError`` (subclass of ``Elke27TimeoutError``) with
+    ``phase`` and ``total_timeout_s``. API_LINK silence no longer maps to
+    ``Elke27AuthError``. ``Result``-style ``link()`` silence returns
+    ``E27LinkTimeout`` in ``Result.error`` instead of ``InvalidCredentials``.
+    ``async_link(timeout_s=...)`` is deprecated (warns once per call; treated as
+    the total); it will be removed in 0.8.0 (#216). Passing both timeout keywords
+    raises ``Elke27InvalidArgument``.
+  - Keepalive miss budget (#149, Elk-E27 #172): after a missed
     ``system.r_u_alive`` probe the kernel sends a second probe immediately and
     disconnects only after 2 consecutive misses. ``SessionConfig``
     ``keepalive_max_missed`` default is now 2 (was 1). Worst-case detection of a
@@ -33,8 +34,8 @@
     is empty. A refused HELLO carries it too. The client's
     ``Panel connection lost`` WARNING now ends with ``err_msg=...`` instead of
     leaving only ``reason=None error_type=...``.
-  - Raw disconnect event (#154, HACS-Elk-E27 #177
-    https://github.com/mitchmitchell/HACS-Elk-E27/issues/177): the raw
+  - Raw disconnect event (#154, Elk-E27 #177
+    https://github.com/mitchmitchell/Elk-E27/issues/177): the raw
     ``DISCONNECTED`` ``Elke27Event`` now carries ``error_type`` and ``err_msg`` in
     ``data`` next to ``connected`` and ``reason``, with the same values as the
     ``ConnectionStateChanged`` it comes from, so subscribers of the raw event
@@ -102,12 +103,10 @@
     it adds nothing to ``keepalive_stats`` and a late write confirmation or reply
     from the old link cannot change a newer probe's round-trip time. No probe goes
     out on the old link during a reconnect, and the loop restarts for the new
-    session without its first probe waiting behind an old one. If the new
-    handshake fails or is cancelled, the old session keeps its keepalive settings
-    and its loop resumes when it had been running. Its send tracking,
-    fire-and-forget reply correlation and consecutive miss count are also kept;
-    they are reset only once the new session has replaced it. Calling
-    ``connect`` or ``close`` from inside the keepalive task raises
+    session without its first probe waiting behind an old one. The old session
+    is torn down before the new handshake starts (#188); if the new handshake
+    fails or is cancelled, the kernel stays closed and no keepalive loop resumes.
+    Calling ``connect`` or ``close`` from inside the keepalive task raises
     ``KernelError`` before ``connect`` changes anything. ``close`` resets the
     miss count once the loop has stopped. The probe's write wait uses
     ``asyncio.timeout`` instead of ``asyncio.wait_for``, which on Python 3.11 can
@@ -125,9 +124,34 @@
     probe's terminal outcome, or on ``E27 keepalive armed`` not being logged
     after a failed reconnect of an already-ended loop, instead of counting
     event-loop yields.
-
-  - Session inventory on the snapshot (Elk-E27 #172
-    https://github.com/mitchmitchell/Elk-E27/issues/172, planned for 0.7.0):
+  - Authenticate across a disconnect (#116, #157): a user-initiated
+    ``authenticate`` whose reply arrives after the link dropped or the client
+    disconnected or closed no longer reports success, re-caches the PIN or marks
+    auth failed; it returns ``Elke27DisconnectedError``. A stale reply cannot
+    change the PIN that a newer session accepted.
+  - Session close during connect (#90, #198): ``Session.close()`` now aborts a
+    ``connect()`` that is still in flight. ``connect()`` then raises the new
+    ``SessionClosedError`` (in ``elke27_lib.session_thread``, a subclass of
+    ``SessionIOError``, so existing ``SessionIOError`` handling still catches it)
+    instead of finishing the handshake, and no receiver thread is left behind. A
+    later ``connect()`` on the same ``Session`` works. A HELLO socket error without a
+    close now tears the session down like a TCP connect failure.
+  - One owner per kernel (#186, #188, #187, #193, #196, #197): a reconnect replaces
+    the old session through the same teardown as ``close()``, and only the session
+    that currently owns the kernel can act on it. Messages, disconnects and send
+    failures from a replaced session, including a late or synchronous send failure,
+    no longer disconnect or retry the new session. A replaced session that is still
+    connected reports one ``connected=False`` (reason ``closed``) before the new
+    ``connected=True``; a reconnect after a link drop reports the drop once.
+  - Unretrieved reply future (#143, #156): when a command's send raises an
+    unexpected exception, its pending reply future is released, so a later
+    ``close()`` no longer makes asyncio log "Future exception was never retrieved".
+  - Documented-field manifest (#159, #160): the wheel now ships
+    ``elke27_lib.protocol_manifest``, generated data listing documented response and
+    broadcast field names per message type, used by tests. Nothing in the library
+    imports it at runtime, so behavior is unchanged.
+  - Session inventory on the snapshot (#220, Elk-E27 #172
+    https://github.com/mitchmitchell/Elk-E27/issues/172):
     ``PanelSnapshot`` has a new field ``inventory`` (default ``None``) holding a
     frozen ``PanelInventory`` (exported from ``elke27_lib``) with the ids the panel
     reported as configured this session: ``areas``, ``zones`` and ``outputs``, plus
@@ -192,7 +216,7 @@
     with ``Elke27DisconnectedError`` or ``Elke27SnapshotPublicationError``; it does not
     raise those types. If the deadline passes before publication, ``async_execute``
     still returns ``Result(ok=True)`` and logs a WARNING, so ``get_snapshot()`` may be
-    stale. Timeout handling changed in Unreleased (#147). (b) Ack-only
+    stale. Timeout handling changed in 0.7.0 (#147). (b) Ack-only
     ``area_set_arm_state`` or ``zone_set_status`` runs a follow-up ``area_get_status``
     or ``zone_get_status``. Any failure of that
     nested read (including its publication wait) is a failed refresh on the write:
