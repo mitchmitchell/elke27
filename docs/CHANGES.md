@@ -2,13 +2,14 @@
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
     overall budget across TCP connect, discovery nonce, and API_LINK (default 15 s,
-    ``DEFAULT_LINK_TOTAL_TIMEOUT_S`` in ``elke27_lib.link_deadline``). Expiry raises ``Elke27LinkTimeoutError``
-    (subclass of ``Elke27TimeoutError``) with ``phase`` and ``total_timeout_s``.
-    API_LINK silence no longer maps to ``Elke27AuthError``. ``Result``-style ``link()``
-    silence returns ``E27LinkTimeout`` in ``Result.error`` instead of
-    ``InvalidCredentials``. ``async_link(timeout_s=...)`` is deprecated (warns once per
-    call; treated as the total); it will be removed in 0.8.0 (#216). Passing both timeout
-    keywords raises ``Elke27InvalidArgument``.
+    ``DEFAULT_LINK_TOTAL_TIMEOUT_S`` in ``elke27_lib.link_deadline``). Expiry
+    raises ``Elke27LinkTimeoutError`` (subclass of ``Elke27TimeoutError``) with
+    ``phase`` and ``total_timeout_s``. API_LINK silence no longer maps to
+    ``Elke27AuthError``. ``Result``-style ``link()`` silence returns
+    ``E27LinkTimeout`` in ``Result.error`` instead of ``InvalidCredentials``.
+    ``async_link(timeout_s=...)`` is deprecated (warns once per call; treated as
+    the total); it will be removed in 0.8.0 (#216). Passing both timeout keywords
+    raises ``Elke27InvalidArgument``.
   - Keepalive miss budget (#149, Elk-E27 #172): after a missed
     ``system.r_u_alive`` probe the kernel sends a second probe immediately and
     disconnects only after 2 consecutive misses. ``SessionConfig``
@@ -102,12 +103,10 @@
     it adds nothing to ``keepalive_stats`` and a late write confirmation or reply
     from the old link cannot change a newer probe's round-trip time. No probe goes
     out on the old link during a reconnect, and the loop restarts for the new
-    session without its first probe waiting behind an old one. If the new
-    handshake fails or is cancelled, the old session keeps its keepalive settings
-    and its loop resumes when it had been running. Its send tracking,
-    fire-and-forget reply correlation and consecutive miss count are also kept;
-    they are reset only once the new session has replaced it. Calling
-    ``connect`` or ``close`` from inside the keepalive task raises
+    session without its first probe waiting behind an old one. The old session
+    is torn down before the new handshake starts (#188); if the new handshake
+    fails or is cancelled, the kernel stays closed and no keepalive loop resumes.
+    Calling ``connect`` or ``close`` from inside the keepalive task raises
     ``KernelError`` before ``connect`` changes anything. ``close`` resets the
     miss count once the loop has stopped. The probe's write wait uses
     ``asyncio.timeout`` instead of ``asyncio.wait_for``, which on Python 3.11 can
@@ -126,10 +125,10 @@
     after a failed reconnect of an already-ended loop, instead of counting
     event-loop yields.
   - Authenticate across a disconnect (#116, #157): a user-initiated
-    ``authenticate`` whose reply arrives after the link dropped or a reauth started
-    no longer reports success, re-caches the PIN or marks auth failed; it returns
-    ``Elke27DisconnectedError``. A stale reply cannot change the PIN that a newer
-    session accepted.
+    ``authenticate`` whose reply arrives after the link dropped or the client
+    disconnected or closed no longer reports success, re-caches the PIN or marks
+    auth failed; it returns ``Elke27DisconnectedError``. A stale reply cannot
+    change the PIN that a newer session accepted.
   - Session close during connect (#90, #198): ``Session.close()`` now aborts a
     ``connect()`` that is still in flight. ``connect()`` then raises the new
     ``SessionClosedError`` (in ``elke27_lib.session_thread``, a subclass of
