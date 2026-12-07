@@ -1,4 +1,4 @@
-  Unreleased
+  Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-06)
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
     overall budget across TCP connect, discovery nonce, and API_LINK (default 15 s,
@@ -125,9 +125,8 @@
     probe's terminal outcome, or on ``E27 keepalive armed`` not being logged
     after a failed reconnect of an already-ended loop, instead of counting
     event-loop yields.
-
-  - Session inventory on the snapshot (Elk-E27 #172
-    https://github.com/mitchmitchell/Elk-E27/issues/172, planned for 0.7.0):
+  - Session inventory on the snapshot (#220, Elk-E27 #172
+    https://github.com/mitchmitchell/Elk-E27/issues/172):
     ``PanelSnapshot`` has a new field ``inventory`` (default ``None``) holding a
     frozen ``PanelInventory`` (exported from ``elke27_lib``) with the ids the panel
     reported as configured this session: ``areas``, ``zones`` and ``outputs``, plus
@@ -192,7 +191,7 @@
     with ``Elke27DisconnectedError`` or ``Elke27SnapshotPublicationError``; it does not
     raise those types. If the deadline passes before publication, ``async_execute``
     still returns ``Result(ok=True)`` and logs a WARNING, so ``get_snapshot()`` may be
-    stale. Timeout handling changed in Unreleased (#147). (b) Ack-only
+    stale. Timeout handling changed in 0.7.0 (#147). (b) Ack-only
     ``area_set_arm_state`` or ``zone_set_status`` runs a follow-up ``area_get_status``
     or ``zone_get_status``. Any failure of that
     nested read (including its publication wait) is a failed refresh on the write:
