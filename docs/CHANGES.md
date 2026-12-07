@@ -146,10 +146,9 @@
   - Unretrieved reply future (#143, #156): when a command's send raises an
     unexpected exception, its pending reply future is released, so a later
     ``close()`` no longer makes asyncio log "Future exception was never retrieved".
-  - Documented-field manifest (#159, #160): the wheel now ships
-    ``elke27_lib.protocol_manifest``, generated data listing documented response and
-    broadcast field names per message type, used by tests. Nothing in the library
-    imports it at runtime, so behavior is unchanged.
+  - Documented-field manifest (#159, #160): generated test data listing documented
+    response and broadcast field names per message type, used by the field audit
+    tests. It lives under ``test/`` and is not shipped in the wheel or the sdist.
   - Session inventory on the snapshot (#220, Elk-E27 #172
     https://github.com/mitchmitchell/Elk-E27/issues/172):
     ``PanelSnapshot`` has a new field ``inventory`` (default ``None``) holding a

@@ -74,7 +74,6 @@ def test_bracket_inside_a_string_does_not_change_array_depth(tmp_path: Path) -> 
 EXPECTED_EXCLUDE = {
     "devtools/extract_doc_fields.py",
     "src/elke27_lib/handlers",
-    "src/elke27_lib/protocol_manifest.py",
     "test/fixtures",
     "test/helpers/panel_simulator.py",
     "test/test_extract_doc_fields.py",

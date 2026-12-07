@@ -10,7 +10,6 @@ rule does not read yet: fixtures, the files the field-map audit is still changin
 LEGACY_COMMENT_EXCLUDE = {
     "devtools/extract_doc_fields.py",
     "src/elke27_lib/handlers",
-    "src/elke27_lib/protocol_manifest.py",
     "test/fixtures",
     "test/helpers/panel_simulator.py",
     "test/test_extract_doc_fields.py",

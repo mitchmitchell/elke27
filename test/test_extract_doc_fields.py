@@ -5,12 +5,13 @@ from __future__ import annotations
 import ast
 import importlib.util
 import sys
+import tomllib
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
-from elke27_lib import protocol_manifest
+from test import protocol_manifest
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -242,7 +243,7 @@ def test_rendered_manifest_round_trips_and_is_sorted() -> None:
 
 
 def test_checked_in_manifest_is_exactly_generator_output() -> None:
-    path = ROOT / "src" / "elke27_lib" / "protocol_manifest.py"
+    path = ROOT / "test" / "protocol_manifest.py"
 
     rendered = extractor.render_manifest(
         protocol_manifest.DOCUMENTED_FIELDS, protocol_manifest.DOCUMENTED_GROUP_FIELDS
@@ -290,6 +291,16 @@ def test_no_library_module_imports_the_manifest() -> None:
                 importers.append(path.name)
 
     assert importers == []
+
+
+def test_manifest_is_test_data_left_out_of_the_package_and_sdist() -> None:
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    targets = config["tool"]["hatch"]["build"]["targets"]
+
+    assert not (ROOT / "src" / "elke27_lib" / "protocol_manifest.py").exists()
+    assert (ROOT / "test" / "protocol_manifest.py").is_file()
+    assert targets["wheel"]["packages"] == ["src/elke27_lib"]
+    assert "test/protocol_manifest.py" in targets["sdist"]["exclude"]
 
 
 def test_read_lines_keeps_page_breaks_inside_lines(tmp_path: Path) -> None:
