@@ -1,17 +1,14 @@
-"""Tests for devtools/extract_doc_fields.py and the checked-in protocol manifest."""
+"""Tests for devtools/extract_doc_fields.py that do not read the checked-in manifest."""
 
 from __future__ import annotations
 
 import ast
 import importlib.util
 import sys
-import tomllib
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-
-from test import protocol_manifest
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -222,8 +219,6 @@ def test_reviewed_supplement_names_the_two_phase_one_types() -> None:
         ("area", "get_trouble"): frozenset({"area_id", "error_code"}),
         ("zone", "get_all_zones_status"): frozenset({"status", "error_code"}),
     }
-    for message_type, names in extractor.REVIEWED_SUPPLEMENT.items():
-        assert protocol_manifest.DOCUMENTED_FIELDS[message_type] == names
 
 
 def test_rendered_manifest_round_trips_and_is_sorted() -> None:
@@ -242,42 +237,6 @@ def test_rendered_manifest_round_trips_and_is_sorted() -> None:
     assert source.index('"m",') < source.index('"n",')
 
 
-def test_checked_in_manifest_is_exactly_generator_output() -> None:
-    path = ROOT / "test" / "protocol_manifest.py"
-
-    rendered = extractor.render_manifest(
-        protocol_manifest.DOCUMENTED_FIELDS, protocol_manifest.DOCUMENTED_GROUP_FIELDS
-    )
-
-    assert path.read_text(encoding="utf-8") == rendered
-
-
-def test_manifest_has_field_names_for_every_message_type() -> None:
-    fields = protocol_manifest.DOCUMENTED_FIELDS
-
-    assert fields
-    for (group, command), names in fields.items():
-        assert group and command
-        assert names
-        assert all(isinstance(name, str) and name for name in names)
-    for group, names in protocol_manifest.DOCUMENTED_GROUP_FIELDS.items():
-        assert group
-        assert names
-        assert all(isinstance(name, str) and name for name in names)
-
-
-def test_system_attribs_lists_burg_supervision_time_in_one_spelling() -> None:
-    names = protocol_manifest.DOCUMENTED_FIELDS[("system", "get_attribs")]
-
-    assert "Burg Supervision Time" in names
-    assert "BurgSupervision Time" not in names
-    matrix = (ROOT / "docs" / "audit" / "field-matrix" / "system_get_attribs.md").read_text(
-        encoding="utf-8"
-    )
-    assert matrix.count("| `Burg Supervision Time` |") == 1
-    assert "BurgSupervision" not in matrix
-
-
 def test_no_library_module_imports_the_manifest() -> None:
     importers: list[str] = []
     for path in (ROOT / "src" / "elke27_lib").rglob("*.py"):
@@ -291,16 +250,6 @@ def test_no_library_module_imports_the_manifest() -> None:
                 importers.append(path.name)
 
     assert importers == []
-
-
-def test_manifest_is_test_data_left_out_of_the_package_and_sdist() -> None:
-    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    targets = config["tool"]["hatch"]["build"]["targets"]
-
-    assert not (ROOT / "src" / "elke27_lib" / "protocol_manifest.py").exists()
-    assert (ROOT / "test" / "protocol_manifest.py").is_file()
-    assert targets["wheel"]["packages"] == ["src/elke27_lib"]
-    assert "test/protocol_manifest.py" in targets["sdist"]["exclude"]
 
 
 def test_read_lines_keeps_page_breaks_inside_lines(tmp_path: Path) -> None:
