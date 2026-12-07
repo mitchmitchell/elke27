@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import ast
 import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+from test.helpers.sdist import manifest_importers
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -238,18 +239,7 @@ def test_rendered_manifest_round_trips_and_is_sorted() -> None:
 
 
 def test_no_library_module_imports_the_manifest() -> None:
-    importers: list[str] = []
-    for path in (ROOT / "src" / "elke27_lib").rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            names: list[str] = []
-            if isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                names = [node.module or "", *(alias.name for alias in node.names)]
-            if any("protocol_manifest" in name for name in names):
-                importers.append(path.name)
-
-    assert importers == []
+    assert manifest_importers(ROOT, ROOT / "src" / "elke27_lib") == set()
 
 
 def test_read_lines_keeps_page_breaks_inside_lines(tmp_path: Path) -> None:

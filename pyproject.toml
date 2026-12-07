@@ -93,7 +93,11 @@ packages = ["src/elke27_lib"]
 artifacts = ["src/elke27_lib/py.typed"]
 
 [tool.hatch.build.targets.sdist]
-exclude = ["test/protocol_manifest.py", "test/test_protocol_manifest_audit.py"]
+exclude = [
+    "test/protocol_manifest.py",
+    "test/test_protocol_manifest_audit.py",
+    "test/test_repo_only_guards.py",
+]
 
 
 # ---- Settings ----
