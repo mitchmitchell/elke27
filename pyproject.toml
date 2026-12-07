@@ -92,6 +92,9 @@ packages = ["src/elke27_lib"]
 # Ship the PEP 561 marker so downstream type checkers use inline types.
 artifacts = ["src/elke27_lib/py.typed"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["test/protocol_manifest.py", "test/test_protocol_manifest_audit.py"]
+
 
 # ---- Settings ----
 
