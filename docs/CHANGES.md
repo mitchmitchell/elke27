@@ -1,4 +1,4 @@
-  Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-06)
+  Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-11)
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
     overall budget across TCP connect, discovery nonce, and API_LINK (default 15 s,
@@ -162,7 +162,7 @@
     ``thermostats`` are ``None`` when that domain's configured list has not completed
     (READY does not wait for them); they join the inventory when it completes and
     are never an empty guess. Once a domain's ids are set, they do not change for the
-    rest of the session, so a configuration refresh is seen on the next session.
+    rest of the session, so a change to ids already set is seen on the next session.
     Why: an id missing from the panel's configured list (an unused zone) was
     indistinguishable from a dropped link, so its entity stayed ``unavailable`` after
     a reconnect. Additive; nothing existing changes.
