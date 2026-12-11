@@ -1,33 +1,22 @@
 """Audit tests that read the checked-in manifest, test/protocol_manifest.py.
 
 The manifest and every test module that imports it are left out of the sdist; the
-last test here keeps that list complete.
+last test here, and the exact-list guard in test/test_repo_only_guards.py, keep
+that list complete.
 """
 
 from __future__ import annotations
 
-import ast
 import tomllib
 from pathlib import Path
 
 from test import protocol_manifest
 from test.helpers.devtools import load
+from test.helpers.sdist import MANIFEST_FILE, manifest_importers
 
 ROOT = Path(__file__).resolve().parent.parent
 
 extractor = load("extract_doc_fields")
-
-
-def _imports_manifest(path: Path) -> bool:
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        names: list[str] = []
-        if isinstance(node, ast.Import):
-            names = [alias.name for alias in node.names]
-        elif isinstance(node, ast.ImportFrom):
-            names = [node.module or "", *(alias.name for alias in node.names)]
-        if any("protocol_manifest" in name for name in names):
-            return True
-    return False
 
 
 def test_manifest_matches_the_reviewed_supplement() -> None:
@@ -75,14 +64,10 @@ def test_system_attribs_lists_burg_supervision_time_in_one_spelling() -> None:
 def test_manifest_and_its_importers_are_left_out_of_the_package_and_sdist() -> None:
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     targets = config["tool"]["hatch"]["build"]["targets"]
-    importers = {
-        path.relative_to(ROOT).as_posix()
-        for path in (ROOT / "test").rglob("*.py")
-        if _imports_manifest(path)
-    }
+    importers = manifest_importers(ROOT, ROOT / "test")
 
     assert not (ROOT / "src" / "elke27_lib" / "protocol_manifest.py").exists()
-    assert (ROOT / "test" / "protocol_manifest.py").is_file()
+    assert (ROOT / MANIFEST_FILE).is_file()
     assert targets["wheel"]["packages"] == ["src/elke27_lib"]
     assert "test/test_protocol_manifest_audit.py" in importers
-    assert set(targets["sdist"]["exclude"]) == {"test/protocol_manifest.py", *importers}
+    assert {MANIFEST_FILE, *importers} <= set(targets["sdist"]["exclude"])

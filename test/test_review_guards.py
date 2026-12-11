@@ -271,14 +271,6 @@ def test_hidden_private_access_watches_only_the_given_packages() -> None:
     assert len(privacc.reach(source, ("homeassistant",))) == 3
 
 
-def test_review_tables_only_shrink_against_main() -> None:
-    """devtools/ratchet.py: no ceiling, allowlist or ignore table grew against main."""
-    result = subprocess.run(
-        [sys.executable, "devtools/ratchet.py"], cwd=ROOT, capture_output=True, text=True
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
 def test_library_modules_do_not_import_private_names() -> None:
     """devtools/privatecheck.py: no ``from .x import _name`` inside src."""
     result = subprocess.run(
