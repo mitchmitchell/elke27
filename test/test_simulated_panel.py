@@ -230,7 +230,11 @@ def test_connect_and_disconnect_start_no_threads() -> None:
     connect pool, appears in the later lists and fails the comparison.
     """
     out = subprocess.run(
-        [sys.executable, "-c", NO_THREADS_SCRIPT], check=True, capture_output=True, text=True
+        [sys.executable, "-c", NO_THREADS_SCRIPT],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
     ).stdout
     before, at_ready, after = json.loads(out)
 

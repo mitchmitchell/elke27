@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from elke27_lib.client import Elke27Client
-from elke27_lib.errors import Elke27Error
+from elke27_lib.errors import Elke27ConnectionError
 from elke27_lib.kernel_loop import E27Kernel, KernelError
 from elke27_lib.linking_thread import E27Identity, E27LinkKeys
 from elke27_lib.session_thread import (
@@ -27,7 +27,7 @@ ZONE_REPORT = {"seq": 0, "zone": {"get_status": {"zone_id": 1, "BYPASSED": True,
 
 class _RefusedSession(Session):
     def connect(self) -> SessionInfo:
-        raise SessionIOError("connect refused")
+        raise SessionIOError("connect refused") from ConnectionRefusedError()
 
 
 class _BrokenSession(Session):
@@ -85,7 +85,7 @@ async def test_a_refused_factory_connect_raises_kernel_error_and_a_later_connect
 async def test_a_refused_factory_connect_reaches_the_client_as_a_library_error() -> None:
     client = Elke27Client(session_factory=_factory([True]))
 
-    with pytest.raises(Elke27Error):
+    with pytest.raises(Elke27ConnectionError):
         await client.async_connect("panel.invalid", 2101, LinkKeys("aa", "bb", "cc"))
 
 
