@@ -165,8 +165,8 @@ class _InProcessSession(Session):
         on_sent: Callable[[float], None] | None = None,
         on_fail: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if on_sent is not None:
-            on_sent(time.monotonic())
+        for callback in filter(None, (on_sent,)):
+            callback(time.monotonic())
         self._answer(self, obj)
 
     def receive(self, msg: Mapping[str, Any]) -> None:

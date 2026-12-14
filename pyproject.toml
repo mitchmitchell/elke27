@@ -279,6 +279,7 @@ reportUnreachable = false
 loop_modules = [
     "src/elke27_lib/client.py",
     "src/elke27_lib/discovery.py",
+    "src/elke27_lib/testing.py",
 ]
 loop_paths = [
     "src/elke27_lib/__init__.py",
