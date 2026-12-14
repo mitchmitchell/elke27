@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from elke27_lib.client import Elke27Client
-from elke27_lib.errors import Elke27Error
+from elke27_lib.errors import Elke27ProtocolError
 from elke27_lib.events import AreaStatusUpdated, ConnectionStateChanged, Event, ZoneStatusUpdated
 from elke27_lib.testing import SimulatedArea, SimulatedPanel, SimulatedZone
 from elke27_lib.types import ArmMode, ClientConfig, LinkKeys
@@ -197,7 +197,11 @@ async def test_a_route_outside_the_scope_gets_no_reply() -> None:
 
 @pytest.mark.asyncio
 async def test_drop_link_disconnects_and_a_later_command_sends_nothing() -> None:
-    """A report queued before the drop never arrives, and the failed arm never reaches the panel."""
+    """A report queued before the drop never arrives, and the failed arm never reaches the panel.
+
+    The arm raises ``Elke27ProtocolError`` today. elke27#231 tracks changing that to
+    ``Elke27DisconnectedError``; this assertion changes with that fix.
+    """
     panel = _small_panel()
     client = await _connected(panel)
     events: list[Event] = []
@@ -210,8 +214,9 @@ async def test_drop_link_disconnects_and_a_later_command_sends_nothing() -> None
     assert client.is_ready is False
     assert [evt.connected for evt in events if isinstance(evt, ConnectionStateChanged)] == [False]
     assert client.get_snapshot().zones[1].open is False
-    with pytest.raises(Elke27Error):
+    with pytest.raises(Elke27ProtocolError) as caught:
         await client.async_arm_area(1, mode=ArmMode.ARMED_AWAY, pin=PIN)
+    assert type(caught.value) is Elke27ProtocolError
     assert (await _connected(panel)).get_snapshot().areas[1].arm_mode is ArmMode.DISARMED
 
     await client.async_disconnect()
@@ -260,3 +265,43 @@ async def test_two_panels_in_one_loop_keep_independent_state() -> None:
 def test_importing_the_testing_module_does_not_import_pytest() -> None:
     code = "import sys, elke27_lib.testing; sys.exit('pytest' in sys.modules)"
     assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+@pytest.mark.asyncio
+async def test_a_panel_built_with_a_serial_reports_it() -> None:
+    panel = SimulatedPanel(
+        areas={1: SimulatedArea("Area 1")}, zones={1: SimulatedZone("Zone 1")}, serial="E27SN-0042"
+    )
+    client = await _connected(panel)
+
+    assert client.get_snapshot().panel.serial == "E27SN-0042"
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_a_panel_without_a_serial_reports_none() -> None:
+    client = await _connected(_small_panel())
+
+    assert client.get_snapshot().panel.serial is None
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_two_panels_report_their_own_serials() -> None:
+    first, second = (
+        SimulatedPanel(
+            areas={1: SimulatedArea("Area 1")}, zones={1: SimulatedZone("Zone 1")}, serial=serial
+        )
+        for serial in ("E27SN-0001", "E27SN-0002")
+    )
+    first_client, second_client = await _connected(first), await _connected(second)
+
+    assert (
+        first_client.get_snapshot().panel.serial,
+        second_client.get_snapshot().panel.serial,
+    ) == (
+        "E27SN-0001",
+        "E27SN-0002",
+    )
+    await first_client.async_disconnect()
+    await second_client.async_disconnect()

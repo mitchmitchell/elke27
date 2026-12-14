@@ -69,3 +69,23 @@ async def test_reply_has_the_documented_shape(
         assert set(result.data) <= documented
 
     await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_version_info_with_a_serial_has_the_documented_shape() -> None:
+    panel = SimulatedPanel(
+        areas={1: SimulatedArea("Area 1")}, zones={1: SimulatedZone("Zone 1")}, serial="E27SN-0042"
+    )
+    client = panel.make_client()
+    await client.async_connect("panel.invalid", 2101, LinkKeys("aa", "bb", "cc"))
+    assert await client.wait_ready(READY_TIMEOUT_S)
+
+    result = await client.async_execute("control_get_version_info")
+
+    assert result.ok, result.error
+    assert result.data is not None
+    assert result.data["sn"] == "E27SN-0042"
+    assert_payload_shape("control_get_version_info", result.data)
+    assert set(result.data) <= protocol_manifest.DOCUMENTED_FIELDS[("control", "get_version_info")]
+
+    await client.async_disconnect()

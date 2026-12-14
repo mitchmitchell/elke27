@@ -303,11 +303,14 @@ such as the Home Assistant integration. It carries the same compatibility promis
 as the rest of the public API. It needs no extra dependency and does not import
 `pytest`.
 
-- `SimulatedPanel(areas=..., zones=...)` is an in-process panel. `areas` maps area
+- `SimulatedPanel(areas=..., zones=..., *, serial=None)` is an in-process panel. `areas` maps area
   ids to `SimulatedArea(name, arm_state="DISARMED", ready=True, alarm_zone="")`;
   `zones` maps zone ids to `SimulatedZone(name, area_id=1,
   definition="BURG PERIM INST", open=False, bypassed=False)`. Every other domain is
-  configured empty.
+  configured empty. `serial` is reported as `sn` in `control.get_version_info` and
+  becomes the snapshot's `panel.serial`; with `None` the panel reports a placeholder
+  serial and `panel.serial` stays `None`. The panel reports no MAC; set the MAC
+  through discovery.
 - `panel.make_client(config=None)` returns a real `Elke27Client`. Its
   `async_connect` reaches this panel whatever host, port and link keys it gets, and
   runs the client's real bootstrap. The client reaches READY with the scripted

@@ -31,6 +31,7 @@ __all__ = ["SimulatedArea", "SimulatedPanel", "SimulatedZone"]
 _OK = int(E27ErrorCode.ELKERR_NONE)
 _APP_FIRMWARE = (5 << 8) | 37
 _TABLE_ELEMENTS = 64
+_PLACEHOLDER_SERIAL = "000000000000"
 _TABLE_DOMAINS = ("area", "zone", "output", "light", "barrier", "lock", "tstat")
 _CONFIGURED_KEYS: Mapping[str, str] = {
     "area": "areas",
@@ -175,6 +176,9 @@ class SimulatedPanel:
     Every client from ``make_client`` connects to this panel, whatever host, port
     and link keys it passes to ``async_connect``. All state belongs to the
     instance, so panels in one event loop are independent.
+
+    ``serial`` is reported as ``sn`` in ``control.get_version_info``. With ``None`` the
+    panel reports a placeholder serial, which the client treats as unknown.
     """
 
     def __init__(
@@ -182,8 +186,10 @@ class SimulatedPanel:
         *,
         areas: Mapping[int, SimulatedArea],
         zones: Mapping[int, SimulatedZone],
+        serial: str | None = None,
     ) -> None:
         self._areas = dict(areas)
+        self._serial = serial
         self._zones = dict(zones)
         self._sessions: list[_InProcessSession] = []
         self._in_flight = 0
@@ -335,7 +341,7 @@ class SimulatedPanel:
 
     def _version_info(self, payload: Mapping[str, Any]) -> _Body:
         return {
-            "sn": "000000000000",
+            "sn": self._serial or _PLACEHOLDER_SERIAL,
             "hw": "1.0",
             "boot": "1.0",
             "app": _APP_FIRMWARE,

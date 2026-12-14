@@ -30,6 +30,11 @@ class _RefusedSession(Session):
         raise SessionIOError("connect refused")
 
 
+class _BrokenSession(Session):
+    def connect(self) -> SessionInfo:
+        raise RuntimeError("factory bug")
+
+
 class _ReadySession(Session):
     def connect(self) -> SessionInfo:
         self.info = SessionInfo(session_id=1, session_key_hex="00", session_hmac_hex="00")
@@ -82,3 +87,22 @@ async def test_a_refused_factory_connect_reaches_the_client_as_a_library_error()
 
     with pytest.raises(Elke27Error):
         await client.async_connect("panel.invalid", 2101, LinkKeys("aa", "bb", "cc"))
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_factory_connect_error_propagates_and_releases_the_session() -> None:
+    sessions: list[Session] = []
+
+    def _broken(cfg: SessionConfig, identity: E27Identity, link_key_hex: str) -> Session:
+        sessions.append(_BrokenSession(cfg, client_identity=identity, link_key_hex=link_key_hex))
+        return sessions[-1]
+
+    kernel = E27Kernel(session_factory=_broken, skip_connect_bootstrap=True)
+
+    with pytest.raises(RuntimeError, match="factory bug"):
+        await kernel.connect(KEYS, client_identity=IDENTITY, session_config=CONFIG)
+
+    broken_on_message = sessions[0].on_message
+    assert broken_on_message is not None
+    broken_on_message(ZONE_REPORT)
+    assert kernel.state.zones == {}
