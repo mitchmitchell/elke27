@@ -88,6 +88,7 @@ class _FakePanel:
         self.held: list[tuple[_FakeSession, dict[str, Any]]] = []
         # (domain, name) -> reply builder; overrides the default empty ack.
         self.overrides: dict[tuple[str, str], Callable[[dict[str, Any]], dict[str, Any]]] = {}
+        self.hold_routes: set[tuple[str, str]] = set()
 
     @property
     def session(self) -> _FakeSession:
@@ -124,6 +125,9 @@ class _FakePanel:
         domain = next(k for k in msg if k not in ("seq", "session_id"))
         name = next(iter(msg[domain]))
         build = self.overrides.get((domain, name))
+        if (domain, name) in self.hold_routes:
+            self.held.append((session, {"seq": seq, domain: {name: {"error_code": 0}}}))
+            return
         if build is not None:
             reply = build(msg)
         elif name == "get_configured":
@@ -1659,6 +1663,47 @@ async def test_session_change_clears_pin_for_refresh_csm(panel: _FakePanel) -> N
     assert panel.session is not first
     await client.async_refresh_csm()
     assert _pin_messages(panel.session.sent) == []
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_refresh_csm_returns_at_once_when_no_csm_changed(panel: _FakePanel) -> None:
+    client, _ = await _connected(request_timeout_s=60.0)
+    first = await asyncio.wait_for(client.async_refresh_csm(), timeout=5.0)
+    second = await asyncio.wait_for(client.async_refresh_csm(), timeout=5.0)
+    assert second == first
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_refresh_csm_returns_the_changed_csm(panel: _FakePanel) -> None:
+    client, _ = await _connected(request_timeout_s=60.0)
+    before = await asyncio.wait_for(client.async_refresh_csm(), timeout=5.0)
+    panel.overrides[("area", "get_table_info")] = lambda msg: {
+        "seq": msg["seq"],
+        "area": {"get_table_info": {"error_code": 0, "table_csm": 7}},
+    }
+    after = await asyncio.wait_for(client.async_refresh_csm(), timeout=5.0)
+    assert after.table_csms["area"] == 7
+    assert after.version == before.version + 1
+    assert client.get_csm_snapshot() == after
+    await client.async_disconnect()
+
+
+@pytest.mark.asyncio
+async def test_refresh_csm_still_waits_for_a_reply_that_has_not_arrived(
+    panel: _FakePanel,
+) -> None:
+    client, _ = await _connected(request_timeout_s=0.05)
+    before = await client.async_refresh_csm()
+    panel.hold_routes.add(("area", "get_table_info"))
+    panel.overrides[("zone", "get_table_info")] = lambda msg: {
+        "seq": msg["seq"],
+        "zone": {"get_table_info": {"error_code": 0, "table_csm": 9}},
+    }
+    after = await client.async_refresh_csm()
+    assert after.table_csms["zone"] == 9
+    assert after.version == before.version + 1
     await client.async_disconnect()
 
 

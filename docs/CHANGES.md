@@ -1,3 +1,14 @@
+  CSM refresh (unreleased)
+
+  - ``Elke27Client.async_refresh_csm`` (#232): returns as soon as the replies to
+    its table-info requests have arrived. It used to wait for a CSM-change event,
+    which never comes when no CSM changed, so it ran out the full
+    ``request_timeout_s`` (5 s by default) and then returned the old snapshot.
+    A table CSM that did change is still in the returned snapshot, and a reply
+    that never arrives is still bounded by ``request_timeout_s``.
+  - ``E27Kernel.request_csm_refresh`` now returns the sequence numbers of the
+    table-info requests it sent (a tuple; it returned ``None``).
+
   Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-11)
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one

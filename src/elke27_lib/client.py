@@ -2727,27 +2727,34 @@ class Elke27Client:
 
         loop = asyncio.get_running_loop()
         done = asyncio.Event()
-        captured: CsmSnapshot | None = None
+        arrived: set[int] = set()
+        expected: set[int] | None = None
 
-        def _on_evt(evt: Event) -> None:
-            nonlocal captured
-            if isinstance(evt, CsmSnapshotUpdated):
-                captured = evt.snapshot
-                loop.call_soon_threadsafe(done.set)
+        def _settle() -> None:
+            if expected is not None and expected <= arrived:
+                done.set()
 
-        token = self._kernel.subscribe(_on_evt, kinds={CsmSnapshotUpdated.KIND})
+        def _record(seq: int) -> None:
+            arrived.add(seq)
+            _settle()
+
+        def _on_response(seq: int, _route: tuple[str, str], _handled: bool) -> None:
+            loop.call_soon_threadsafe(_record, seq)
+
+        remove_listener = self._kernel.add_dispatch_listener(_on_response)
         try:
             try:
-                self._kernel.request_csm_refresh(auth_pin=self._session_auth_pin())
+                expected = set(self._kernel.request_csm_refresh(auth_pin=self._session_auth_pin()))
             except BaseException as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
                 self._raise_v2_error(exc, phase="refresh_csm")
+            _settle()
             timeout_value = self._kernel.request_timeout_s
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(done.wait(), timeout=timeout_value)
         finally:
-            self._kernel.unsubscribe(token)
+            remove_listener()
 
-        snapshot = captured or self._kernel.state.csm_snapshot
+        snapshot = self._kernel.state.csm_snapshot
         if snapshot is None:
             snapshot = update_csm_snapshot(self._kernel.state) or self._kernel.state.csm_snapshot
         if snapshot is None:

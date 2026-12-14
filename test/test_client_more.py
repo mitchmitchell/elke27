@@ -313,7 +313,7 @@ async def test_async_refresh_csm_and_domain_config(monkeypatch: pytest.MonkeyPat
     with pytest.raises(Elke27ConnectionError):
         await client.async_refresh_csm()
 
-    monkeypatch.setattr(kernel, "request_csm_refresh", lambda **_k: None)
+    monkeypatch.setattr(kernel, "request_csm_refresh", lambda **_k: ())
     monkeypatch.setattr(client_mod, "update_csm_snapshot", lambda *_a, **_k: None)
     kernel.state.csm_snapshot = None
     with pytest.raises(Elke27ProtocolErrorV2):
@@ -335,7 +335,7 @@ async def test_async_refresh_csm_and_domain_config(monkeypatch: pytest.MonkeyPat
     assert called["area"] == 1
     with pytest.raises(Elke27InvalidArgument):
         await client.async_refresh_domain_config("bad")
-    assert virtual_clock().now - START_S == pytest.approx(kernel.request_timeout_s)
+    assert virtual_clock().now - START_S == pytest.approx(0.0)
 
 
 def test_safe_request_and_set_output(monkeypatch: pytest.MonkeyPatch) -> None:
