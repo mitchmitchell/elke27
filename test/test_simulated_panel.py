@@ -300,12 +300,7 @@ async def test_two_panels_report_their_own_serials() -> None:
     )
     first_client, second_client = await _connected(first), await _connected(second)
 
-    assert (
-        first_client.get_snapshot().panel.serial,
-        second_client.get_snapshot().panel.serial,
-    ) == (
-        "E27SN-0001",
-        "E27SN-0002",
-    )
+    assert first_client.get_snapshot().panel.serial == "E27SN-0001"
+    assert second_client.get_snapshot().panel.serial == "E27SN-0002"
     await first_client.async_disconnect()
     await second_client.async_disconnect()

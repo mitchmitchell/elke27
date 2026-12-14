@@ -835,6 +835,7 @@ class E27Kernel:
             finally:
                 if not connect_cf.done():
                     self._disown(s)
+                    _close_session_soon(s)
         try:
             await asyncio.wrap_future(connect_cf, loop=loop)
         except asyncio.CancelledError:

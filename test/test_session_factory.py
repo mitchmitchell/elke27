@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 
 import pytest
@@ -31,8 +33,16 @@ class _RefusedSession(Session):
 
 
 class _BrokenSession(Session):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.closed = threading.Event()
+
     def connect(self) -> SessionInfo:
         raise RuntimeError("factory bug")
+
+    def close(self) -> None:
+        self.closed.set()
+        super().close()
 
 
 class _ReadySession(Session):
@@ -91,7 +101,7 @@ async def test_a_refused_factory_connect_reaches_the_client_as_a_library_error()
 
 @pytest.mark.asyncio
 async def test_an_unexpected_factory_connect_error_propagates_and_releases_the_session() -> None:
-    sessions: list[Session] = []
+    sessions: list[_BrokenSession] = []
 
     def _broken(cfg: SessionConfig, identity: E27Identity, link_key_hex: str) -> Session:
         sessions.append(_BrokenSession(cfg, client_identity=identity, link_key_hex=link_key_hex))
@@ -99,9 +109,11 @@ async def test_an_unexpected_factory_connect_error_propagates_and_releases_the_s
 
     kernel = E27Kernel(session_factory=_broken, skip_connect_bootstrap=True)
 
-    with pytest.raises(RuntimeError, match="factory bug"):
+    with pytest.raises(RuntimeError, match="factory bug") as caught:
         await kernel.connect(KEYS, client_identity=IDENTITY, session_config=CONFIG)
 
+    assert type(caught.value) is RuntimeError
+    assert await asyncio.to_thread(sessions[0].closed.wait, 5)
     broken_on_message = sessions[0].on_message
     assert broken_on_message is not None
     broken_on_message(ZONE_REPORT)

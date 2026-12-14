@@ -303,7 +303,7 @@ such as the Home Assistant integration. It carries the same compatibility promis
 as the rest of the public API. It needs no extra dependency and does not import
 `pytest`.
 
-- `SimulatedPanel(areas=..., zones=..., *, serial=None)` is an in-process panel. `areas` maps area
+- `SimulatedPanel(*, areas=..., zones=..., serial=None)` is an in-process panel. `areas` maps area
   ids to `SimulatedArea(name, arm_state="DISARMED", ready=True, alarm_zone="")`;
   `zones` maps zone ids to `SimulatedZone(name, area_id=1,
   definition="BURG PERIM INST", open=False, bypassed=False)`. Every other domain is
