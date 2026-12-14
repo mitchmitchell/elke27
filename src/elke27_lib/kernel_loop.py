@@ -828,7 +828,10 @@ class E27Kernel:
             connect_cf = _CONNECT_EXECUTOR.submit(_do_connect_sync)
         else:
             connect_cf = concurrent.futures.Future()
-            connect_cf.set_result(_do_connect_sync())
+            try:
+                connect_cf.set_result(_do_connect_sync())
+            except (E27Error, OSError, session_mod.SessionError) as exc:
+                connect_cf.set_exception(exc)
         try:
             await asyncio.wrap_future(connect_cf, loop=loop)
         except asyncio.CancelledError:

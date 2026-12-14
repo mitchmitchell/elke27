@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
+import json
 import subprocess
 import sys
-import threading
 
 import pytest
 
@@ -27,14 +26,35 @@ ZONES = {
     2: SimulatedZone("Zone 2", bypassed=True),
     5: SimulatedZone("Zone 5", area_id=2, definition="BURG INT"),
 }
-DOC_ARM_STATES = (
-    "DISARMED",
-    "ARMED_STAY",
-    "ARMED_AWAY",
-    "ARMED_STAY_INST",
-    "ARMED_VACATION",
-    "ALARM_MEM",
-)
+DOC_ARM_STATES: dict[str, ArmMode | None] = {
+    "DISARMED": ArmMode.DISARMED,
+    "ARMED_STAY": ArmMode.ARMED_STAY,
+    "ARMED_AWAY": ArmMode.ARMED_AWAY,
+    "ARMED_STAY_INST": ArmMode.ARMED_NIGHT,
+    "ARMED_VACATION": ArmMode.ARMED_VACATION,
+    "ALARM_MEM": None,
+}
+NO_THREADS_SCRIPT = """
+import asyncio, json, threading
+from elke27_lib.testing import SimulatedArea, SimulatedPanel, SimulatedZone
+from elke27_lib.types import LinkKeys
+
+def names():
+    return sorted(thread.name for thread in threading.enumerate())
+
+async def main():
+    await asyncio.to_thread(int)
+    before = names()
+    panel = SimulatedPanel(areas={1: SimulatedArea("Area 1")}, zones={1: SimulatedZone("Zone 1")})
+    client = panel.make_client()
+    await client.async_connect("panel.invalid", 2101, LinkKeys("aa", "bb", "cc"))
+    assert await client.wait_ready(5.0)
+    at_ready = names()
+    await client.async_disconnect()
+    print(json.dumps([before, at_ready, names()]))
+
+asyncio.run(main())
+"""
 
 
 def _small_panel() -> SimulatedPanel:
@@ -85,9 +105,11 @@ async def test_connect_reaches_ready_with_the_scripted_areas_and_zones() -> None
     await client.async_disconnect()
 
 
-@pytest.mark.parametrize("arm_state", DOC_ARM_STATES)
+@pytest.mark.parametrize(("arm_state", "expected"), DOC_ARM_STATES.items())
 @pytest.mark.asyncio
-async def test_each_documented_arm_state_reaches_the_client_unchanged(arm_state: str) -> None:
+async def test_each_documented_arm_state_reaches_the_client_unchanged(
+    arm_state: str, expected: ArmMode | None
+) -> None:
     panel = SimulatedPanel(
         areas={1: SimulatedArea("Area 1", arm_state=arm_state)},
         zones={1: SimulatedZone("Zone 1")},
@@ -95,22 +117,23 @@ async def test_each_documented_arm_state_reaches_the_client_unchanged(arm_state:
     client = await _connected(panel)
 
     assert client.state.areas[1].arm_state == arm_state
-    assert client.get_snapshot().areas[1].arm_mode is Elke27Client.arm_mode_from_panel_string(
-        arm_state
-    )
+    assert client.get_snapshot().areas[1].arm_mode is expected
 
     await client.async_disconnect()
 
 
 @pytest.mark.asyncio
-async def test_arm_and_bypass_through_the_client_change_the_panel_and_the_snapshot() -> None:
+async def test_arm_and_bypass_confirm_through_the_status_reports() -> None:
+    """The write replies carry only ids; the new state arrives in the seq=0 reports."""
     panel = _small_panel()
     client = await _connected(panel)
-    write_replies: list[ZoneStatusUpdated] = []
+    seen: list[tuple[str, str, int, bool]] = []
 
     def _on_event(evt: Event) -> None:
-        if isinstance(evt, ZoneStatusUpdated) and evt.route == ("zone", "set_status"):
-            write_replies.append(evt)
+        if isinstance(evt, ZoneStatusUpdated):
+            seen.append(("zone", evt.classification, evt.zone_id, evt.status_confirmed))
+        elif isinstance(evt, AreaStatusUpdated):
+            seen.append(("area", evt.classification, evt.area_id, evt.status_confirmed))
 
     client.subscribe_typed(_on_event)
 
@@ -120,7 +143,14 @@ async def test_arm_and_bypass_through_the_client_change_the_panel_and_the_snapsh
     snapshot = client.get_snapshot()
     assert snapshot.areas[1].arm_mode is ArmMode.ARMED_AWAY
     assert (snapshot.zones[1].bypassed, snapshot.zones[2].bypassed) == (False, True)
-    assert [(evt.zone_id, evt.status_confirmed) for evt in write_replies] == [(2, True)]
+    assert [event for event in seen if event[0] == "area"][:2] == [
+        ("area", "RESPONSE", 1, False),
+        ("area", "BROADCAST", 1, True),
+    ]
+    assert [event for event in seen if event[0] == "zone"][:2] == [
+        ("zone", "BROADCAST", 2, True),
+        ("zone", "RESPONSE", 2, False),
+    ]
     fresh = (await _connected(panel)).get_snapshot()
     assert fresh.areas[1].arm_mode is ArmMode.ARMED_AWAY
     assert (fresh.zones[1].bypassed, fresh.zones[2].bypassed) == (False, True)
@@ -187,24 +217,21 @@ async def test_drop_link_disconnects_and_a_later_command_sends_nothing() -> None
     await client.async_disconnect()
 
 
-@pytest.mark.asyncio
-async def test_connect_and_disconnect_start_no_threads() -> None:
-    """The thread set never changes: no e27- thread, and no other thread, is started or left.
+def test_connect_and_disconnect_start_no_threads() -> None:
+    """A fresh interpreter, so threads left by earlier tests cannot hide a new one.
 
-    The loop's default executor is warmed first, because the kernel may use
-    ``asyncio.to_thread``, which Home Assistant's cleanup check allows.
+    The default executor is warmed first, because the kernel may use ``asyncio.to_thread``,
+    which Home Assistant's cleanup check allows. Any e27- thread, such as one from the
+    connect pool, appears in the later lists and fails the comparison.
     """
-    await asyncio.to_thread(int)
-    before = set(threading.enumerate())
-
-    client = await _connected(_small_panel())
-    at_ready = set(threading.enumerate())
-    await client.async_disconnect()
-    after = set(threading.enumerate())
+    out = subprocess.run(
+        [sys.executable, "-c", NO_THREADS_SCRIPT], check=True, capture_output=True, text=True
+    ).stdout
+    before, at_ready, after = json.loads(out)
 
     assert at_ready == before
     assert after == before
-    assert not [t.name for t in at_ready | after if t.name.startswith("e27-") and t not in before]
+    assert not [name for name in at_ready + after if name.startswith("e27-")]
 
 
 @pytest.mark.asyncio

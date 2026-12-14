@@ -13,8 +13,7 @@ other domain is configured empty.
 from __future__ import annotations
 
 import asyncio
-import logging
-import time
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
@@ -23,9 +22,7 @@ from typing import Any
 from .client import Elke27Client
 from .const import E27ErrorCode
 from .errors import ConnectionLost
-from .kernel_loop import E27Kernel
 from .linking_thread import E27Identity
-from .outbound_loop import OutboundPriority
 from .session_thread import Session, SessionConfig, SessionInfo, SessionState
 from .types import ClientConfig
 
@@ -157,17 +154,11 @@ class _InProcessSession(Session):
     def start_auto_receive(self) -> None:
         """Nothing to start: replies arrive through ``receive``."""
 
-    def send_json(
-        self,
-        obj: dict[str, Any],
-        *,
-        priority: OutboundPriority = OutboundPriority.NORMAL,
-        on_sent: Callable[[float], None] | None = None,
-        on_fail: Callable[[BaseException], None] | None = None,
-    ) -> None:
-        for callback in filter(None, (on_sent,)):
-            callback(time.monotonic())
-        self._answer(self, obj)
+    def _encode_json(self, obj: dict[str, Any]) -> bytes:
+        return json.dumps(obj).encode()
+
+    def _send_all(self, data: bytes) -> None:
+        self._answer(self, json.loads(data))
 
     def receive(self, msg: Mapping[str, Any]) -> None:
         """Hand one panel message to the kernel while this session is active."""
@@ -196,6 +187,7 @@ class SimulatedPanel:
         self._zones = dict(zones)
         self._sessions: list[_InProcessSession] = []
         self._in_flight = 0
+        self._reports_after_reply: list[tuple[str, _Body]] = []
         self._idle = asyncio.Event()
         self._idle.set()
         self._routes: dict[tuple[str, str], _Route] = {
@@ -217,16 +209,7 @@ class SimulatedPanel:
 
     def make_client(self, config: ClientConfig | None = None) -> Elke27Client:
         """Return a real ``Elke27Client`` whose ``async_connect`` reaches this panel."""
-        cfg = config or ClientConfig()
-        kernel = E27Kernel(
-            event_queue_maxlen=cfg.event_queue_maxlen,
-            logger=logging.getLogger(cfg.logger_name or Elke27Client.__module__),
-            request_timeout_s=cfg.request_timeout_s,
-            outbound_min_interval_s=cfg.outbound_min_interval_s,
-            outbound_max_burst=cfg.outbound_max_burst,
-            session_factory=self._open_session,
-        )
-        return Elke27Client(config, kernel=kernel)
+        return Elke27Client(config, session_factory=self._open_session)
 
     def set_area(
         self,
@@ -291,6 +274,9 @@ class SimulatedPanel:
         reply = self._reply(session, sent)
         if reply is not None:
             self._deliver_soon(session, {"seq": sent["seq"], **reply})
+        reports, self._reports_after_reply = self._reports_after_reply, []
+        for domain, status in reports:
+            self._push(domain, status)
 
     def _reply(self, session: _InProcessSession, sent: Mapping[str, Any]) -> _Body | None:
         if "authenticate" in sent:
@@ -407,6 +393,7 @@ class SimulatedPanel:
     def _set_arm_state(self, payload: Mapping[str, Any]) -> _Body:
         area_id = payload["area_id"]
         self._areas[area_id] = replace(self._areas[area_id], arm_state=payload["arm_state"])
+        self._reports_after_reply.append(("area", self._area_status(area_id)))
         return {"area_id": area_id, "error_code": _OK}
 
     def _zone_attribs(self, payload: Mapping[str, Any]) -> _Body:
@@ -459,4 +446,5 @@ class SimulatedPanel:
     def _set_zone_status(self, payload: Mapping[str, Any]) -> _Body:
         zone_id = payload["zone_id"]
         self._zones[zone_id] = replace(self._zones[zone_id], bypassed=payload["BYPASSED"])
-        return {"zone_id": zone_id, "BYPASSED": self._zones[zone_id].bypassed, "error_code": _OK}
+        self._push("zone", self._zone_status(zone_id))
+        return {"zone_id": zone_id, "error_code": _OK}

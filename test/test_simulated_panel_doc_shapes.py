@@ -5,10 +5,9 @@ reply must pass ``assert_payload_shape`` and use only field names from the
 manifest. The ``set_area`` and ``set_zone`` reports reuse the ``get_status``
 replies, so they are checked with those routes.
 
-Two routes need more than the manifest lists. ``control.authenticate`` is not in
-the manifest, so only ``assert_payload_shape`` checks it. A ``zone.set_status``
-reply also carries ``BYPASSED``, the client's sign that the bypass state is
-confirmed.
+``control.authenticate`` is not in the manifest, so only ``assert_payload_shape``
+checks it. The ``zone.set_status`` and ``area.set_arm_state`` replies carry only the id
+and ``error_code``; the new state arrives in a ``seq=0`` ``get_status`` report.
 """
 
 from __future__ import annotations
@@ -25,9 +24,6 @@ from test.helpers.payload_validation import assert_payload_shape
 
 READY_TIMEOUT_S = 5.0
 NOT_IN_MANIFEST = frozenset({("control", "authenticate")})
-REPLY_EXTRAS: Mapping[tuple[str, str], frozenset[str]] = {
-    ("zone", "set_status"): frozenset({"BYPASSED"}),
-}
 EMPTY_DOMAINS = ("output", "light", "barrier", "lock", "tstat")
 ROUTES: tuple[tuple[str, str, Mapping[str, Any]], ...] = (
     ("control", "authenticate", {"pin": 1234}),
@@ -70,6 +66,6 @@ async def test_reply_has_the_documented_shape(
     assert_payload_shape(f"{domain}_{command}", result.data)
     if (domain, command) not in NOT_IN_MANIFEST:
         documented = protocol_manifest.DOCUMENTED_FIELDS[(domain, command)]
-        assert set(result.data) <= documented | REPLY_EXTRAS.get((domain, command), frozenset())
+        assert set(result.data) <= documented
 
     await client.async_disconnect()
