@@ -294,3 +294,34 @@ when the panel responds with error_code `11008` for auth-gated calls.
   or `None`; the whole result is `None` on timeout, resolution failure or socket
   error. It never raises for network conditions; only invalid arguments raise
   `Elke27InvalidArgument`.
+
+
+## Testing API
+
+`elke27_lib.testing` is a public module for tests of code built on `Elke27Client`,
+such as the Home Assistant integration. It carries the same compatibility promise
+as the rest of the public API. It needs no extra dependency and does not import
+`pytest`.
+
+- `SimulatedPanel(areas=..., zones=...)` is an in-process panel. `areas` maps area
+  ids to `SimulatedArea(name, arm_state="DISARMED", ready=True, alarm_zone="")`;
+  `zones` maps zone ids to `SimulatedZone(name, area_id=1,
+  definition="BURG PERIM INST", open=False, bypassed=False)`. Every other domain is
+  configured empty.
+- `panel.make_client(config=None)` returns a real `Elke27Client`. Its
+  `async_connect` reaches this panel whatever host, port and link keys it gets, and
+  runs the client's real bootstrap. The client reaches READY with the scripted
+  areas and zones.
+- The panel answers the bootstrap, `control.authenticate`,
+  `area.set_arm_state` and `zone.set_status` with the documented reply fields. Arm
+  and bypass commands change the scripted state. Routes outside that set get no
+  reply.
+- `panel.set_area(area_id, *, arm_state=None, ready=None, alarm_zone=None)` and
+  `panel.set_zone(zone_id, *, open=None, bypassed=None)` change the state and push
+  one `seq=0` status report to every connected client.
+- `panel.drop_link()` drops every connected client's link, as a lost TCP
+  connection would. Each client is told before the call returns.
+- `await panel.settled()` returns once every queued reply and status report has
+  been dispatched. It waits on an event, never on a sleep.
+- The panel opens no sockets and starts no threads. All state belongs to the
+  instance, so panels in one event loop are independent.

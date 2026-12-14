@@ -96,6 +96,7 @@ artifacts = ["src/elke27_lib/py.typed"]
 exclude = [
     "test/protocol_manifest.py",
     "test/test_protocol_manifest_audit.py",
+    "test/test_simulated_panel_doc_shapes.py",
     "test/test_repo_only_guards.py",
 ]
 

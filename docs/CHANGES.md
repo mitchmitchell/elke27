@@ -1,3 +1,11 @@
+  Testing API (unreleased)
+
+  - Testing API (#229, Elk-E27 #249): new public module ``elke27_lib.testing``
+    with ``SimulatedPanel``, an in-process panel with scripted areas and zones.
+    ``make_client()`` returns a real ``Elke27Client`` that runs its real bootstrap
+    against the panel, with no sockets and no threads. See "Testing API" in
+    docs/CLIENT_CONTRACT.md.
+
   Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-11)
 
   - Link total deadline (#91): ``async_link`` takes ``total_timeout_s`` for one
