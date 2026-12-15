@@ -1582,9 +1582,11 @@ class E27Kernel:
         *,
         auth_pin: int | None = None,
         domains: Sequence[str] | None = None,
-    ) -> None:
+    ) -> tuple[int, ...]:
         """
         Request minimal CSM refresh (authenticate + table_info only).
+
+        Returns the sequence numbers of the table_info requests that were sent.
         """
         if self._session is None:
             raise KernelError("No active Session. Call connect() successfully first.")
@@ -1593,14 +1595,16 @@ class E27Kernel:
             with contextlib.suppress(E27Error, KeyError, RuntimeError, TypeError, ValueError):
                 self.request(("control", "authenticate"), pin=auth_pin)
 
+        sent: list[int] = []
         for domain in domains or ("area", "zone", "output", "light", "barrier", "lock", "tstat"):
             route = (domain, "get_table_info")
             if self.requests.get(route) is None:
                 continue
             try:
-                self.request(route)
+                sent.append(self.request(route))
             except (E27Error, KeyError, RuntimeError, TypeError, ValueError):
                 continue
+        return tuple(sent)
 
     # -------------------------
     # Event subscriptions

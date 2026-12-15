@@ -397,13 +397,8 @@ async def test_async_refresh_csm(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime.now(UTC)
     snapshot = CsmSnapshot(domain_csms={"a": 1}, table_csms={}, version=1, updated_at=now)
 
-    def _subscribe(cb, kinds=None):  # type: ignore[no-untyped-def]
-        cb(CsmSnapshotUpdated(**_event_base(CsmSnapshotUpdated.KIND), snapshot=snapshot))
-        return 1
-
-    monkeypatch.setattr(kernel, "subscribe", _subscribe)
-    monkeypatch.setattr(kernel, "unsubscribe", lambda _t: None)
-    monkeypatch.setattr(kernel, "request_csm_refresh", lambda **_k: None)
+    kernel.state.csm_snapshot = snapshot
+    monkeypatch.setattr(kernel, "request_csm_refresh", lambda **_k: ())
     assert await client.async_refresh_csm() == snapshot
 
 

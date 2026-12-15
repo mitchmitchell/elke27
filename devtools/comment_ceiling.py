@@ -57,7 +57,7 @@ COMMENT_CEILING: dict[str, int] = {
     "test/test_area_exit_delay_state.py": 2,
     "test/test_barrier_commands.py": 12,
     "test/test_client_execute_coverage.py": 9,
-    "test/test_client_extra.py": 65,
+    "test/test_client_extra.py": 64,
     "test/test_client_more.py": 32,
     "test/test_command_outcome_unknown.py": 2,
     "test/test_command_result.py": 3,
