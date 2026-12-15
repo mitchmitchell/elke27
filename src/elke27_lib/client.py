@@ -179,6 +179,7 @@ from .kernel_loop import (
     KernelInvalidPanelError,
     KernelMissingContextError,
     KernelNotLinkedError,
+    SessionFactory,
 )
 from .link_deadline import (
     DEFAULT_LINK_TOTAL_TIMEOUT_S,
@@ -554,7 +555,8 @@ class Elke27Client:
     This facade intentionally avoids HA-specific concepts.
 
     ``skip_connect_bootstrap`` is for unit/simulator tests only; Home Assistant
-    integrations must never enable it.
+    integrations must never enable it. ``session_factory`` is for
+    ``elke27_lib.testing.SimulatedPanel`` only; it is ignored when ``kernel`` is given.
     """
 
     def __init__(
@@ -569,6 +571,7 @@ class Elke27Client:
         filter_attribs_to_configured: bool = True,
         enable_raw_passthrough: bool = False,
         skip_connect_bootstrap: bool = False,
+        session_factory: SessionFactory | None = None,
     ) -> None:
         self._log: logging.Logger = logger or logging.getLogger(__name__)
         # Raw API pass-through (decision 34) is off unless the caller opts in at
@@ -636,6 +639,7 @@ class Elke27Client:
                 outbound_max_burst=outbound_max_burst,
                 filter_attribs_to_configured=filter_attribs_to_configured,
                 skip_connect_bootstrap=self._skip_connect_bootstrap,
+                session_factory=session_factory,
             )
         else:
             self._kernel = kernel

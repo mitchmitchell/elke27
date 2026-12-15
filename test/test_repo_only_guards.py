@@ -44,3 +44,13 @@ def test_sdist_exclude_is_the_manifest_its_importers_and_the_repo_only_modules()
     assert len(exclude) == len(set(exclude))
     assert set(exclude) == expected_sdist_exclude(ROOT)
     assert MANIFEST_FILE in exclude
+
+
+def test_the_wheel_and_the_sdist_keep_the_public_testing_module() -> None:
+    """``elke27_lib.testing`` ships in both; the CI sdist job also builds them and checks."""
+    targets = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["hatch"][
+        "build"
+    ]["targets"]
+    assert (ROOT / "src" / "elke27_lib" / "testing.py").is_file()
+    assert "src/elke27_lib" in targets["wheel"]["packages"]
+    assert not [rule for rule in targets["sdist"]["exclude"] if rule.startswith("src/")]

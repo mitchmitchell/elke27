@@ -89,6 +89,9 @@ from .redact import redact_for_diagnostics
 from .states import PanelState
 
 RequestBuilder = Callable[..., Mapping[str, Any] | bool]  # returns payload dict or flag
+SessionFactory = Callable[
+    [session_mod.SessionConfig, linking.E27Identity, str], session_mod.Session
+]
 
 
 # Session setup failures where the panel refused HELLO; hello.py logs them at
@@ -388,6 +391,7 @@ class E27Kernel:
     now: Callable[[], float]
     _session: session_mod.Session | None
     _owner: session_mod.Session | None
+    _session_factory: SessionFactory | None
     _attempt: object | None
     _teardown_done: asyncio.Event | None
     state: PanelState
@@ -474,8 +478,14 @@ class E27Kernel:
         filter_attribs_to_configured: bool = True,
         keepalive_test_hooks: KeepaliveTestHooks | None = None,
         skip_connect_bootstrap: bool = False,
+        session_factory: SessionFactory | None = None,
     ) -> None:
+        """``session_factory`` builds an in-process session in place of a TCP one.
+
+        Its ``connect()`` runs on the event loop and must not block or start threads.
+        """
         self._log = logger or logging.getLogger(__name__)
+        self._session_factory = session_factory
         self.now = now_monotonic
         self._keepalive_test_hooks = keepalive_test_hooks
 
@@ -795,7 +805,12 @@ class E27Kernel:
         if self._attempt is not attempt:
             raise KernelError(_SUPERSEDED)
         self._closed_explicitly = False
-        s = session_mod.Session(cfg=cfg, client_identity=client_identity, link_key_hex=link_key_hex)
+        if self._session_factory is None:
+            s = session_mod.Session(
+                cfg=cfg, client_identity=client_identity, link_key_hex=link_key_hex
+            )
+        else:
+            s = self._session_factory(cfg, client_identity, link_key_hex)
         s.wire_log_suppress_seqs = self._raw_passthrough_seqs
         s.bind_loop(loop)
 
@@ -808,9 +823,19 @@ class E27Kernel:
         def _do_connect_sync() -> session_mod.SessionInfo:
             return s.connect()
 
-        connect_cf: concurrent.futures.Future[session_mod.SessionInfo] = _CONNECT_EXECUTOR.submit(
-            _do_connect_sync
-        )
+        connect_cf: concurrent.futures.Future[session_mod.SessionInfo]
+        if self._session_factory is None:
+            connect_cf = _CONNECT_EXECUTOR.submit(_do_connect_sync)
+        else:
+            connect_cf = concurrent.futures.Future()
+            try:
+                connect_cf.set_result(_do_connect_sync())
+            except (E27Error, OSError, session_mod.SessionError) as exc:
+                connect_cf.set_exception(exc)
+            finally:
+                if not connect_cf.done():
+                    self._disown(s)
+                    _close_session_soon(s)
         try:
             await asyncio.wrap_future(connect_cf, loop=loop)
         except asyncio.CancelledError:

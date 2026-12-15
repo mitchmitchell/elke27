@@ -94,6 +94,12 @@ jobs:
           tar -xzf "$RUNNER_TEMP"/sdist-build/*.tar.gz -C "$RUNNER_TEMP/sdist" --strip-components=1
           test ! -e "$RUNNER_TEMP/sdist/.git"
 
+      - name: Check that the sdist and the wheel ship elke27_lib.testing
+        run: |
+          test -f "$RUNNER_TEMP/sdist/src/elke27_lib/testing.py"
+          uv build --wheel --out-dir "$RUNNER_TEMP/wheel-build"
+          unzip -Z1 "$RUNNER_TEMP"/wheel-build/*.whl | grep -qx "elke27_lib/testing.py"
+
       - name: Install dev dependencies into a clean venv from the unpacked sdist
         working-directory: ${{ runner.temp }}/sdist
         env:
