@@ -1694,14 +1694,16 @@ async def test_refresh_csm_returns_the_changed_csm(panel: _FakePanel) -> None:
 async def test_refresh_csm_still_waits_for_a_reply_that_has_not_arrived(
     panel: _FakePanel,
 ) -> None:
-    client, _ = await _connected(request_timeout_s=0.05)
+    client, _ = await _connected(request_timeout_s=0.2)
     before = await client.async_refresh_csm()
     panel.hold_routes.add(("area", "get_table_info"))
     panel.overrides[("zone", "get_table_info")] = lambda msg: {
         "seq": msg["seq"],
         "zone": {"get_table_info": {"error_code": 0, "table_csm": 9}},
     }
+    started = asyncio.get_running_loop().time()
     after = await client.async_refresh_csm()
+    assert asyncio.get_running_loop().time() - started >= 0.15
     assert after.table_csms["zone"] == 9
     assert after.version == before.version + 1
     await client.async_disconnect()
