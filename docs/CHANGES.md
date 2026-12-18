@@ -23,6 +23,9 @@
     ``test/test_repo_only_guards.py``, which the sdist excludes, so the tests in an
     unpacked sdist no longer need git or the ``main`` branch. A CI job now runs
     pytest from the unpacked sdist.
+  - Deprecated ``async_link(timeout_s=...)`` (#216): the deprecated
+    ``timeout_s`` keyword stays in 0.8.0 and still works as before. It is now
+    scheduled for removal in 0.9.0 (#216), and its ``DeprecationWarning`` says so.
 
   Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-11)
 
