@@ -1,4 +1,4 @@
-  Testing API (unreleased)
+  Testing API, CSM Refresh, Sdist Test Guards (0.8.0, 2026-12-18)
 
   - Testing API (#229, Elk-E27 #249): new public module ``elke27_lib.testing``
     with ``SimulatedPanel``, an in-process panel with scripted areas and zones.
@@ -10,8 +10,6 @@
     for ``SimulatedPanel``. With the default (``None``) nothing changes;
     ``Elke27Client`` ignores it when given a ``kernel``.
 
-  CSM refresh (unreleased)
-
   - ``Elke27Client.async_refresh_csm`` (#232): returns as soon as the replies to
     its table-info requests have arrived. It used to wait for a CSM-change event,
     which never comes when no CSM changed, so it ran out the full
@@ -20,6 +18,11 @@
     that never arrives is still bounded by ``request_timeout_s``.
   - ``E27Kernel.request_csm_refresh`` now returns the sequence numbers of the
     table-info requests it sent (a tuple; it returned ``None``).
+  - Sdist test guards (#225, #227): the repo-only guard
+    ``test_review_tables_only_shrink_against_main`` moved into
+    ``test/test_repo_only_guards.py``, which the sdist excludes, so the tests in an
+    unpacked sdist no longer need git or the ``main`` branch. A CI job now runs
+    pytest from the unpacked sdist.
 
   Link Deadline, Keepalive Miss Budget, Disconnect Reason, Session Inventory (0.7.0, 2026-12-11)
 
