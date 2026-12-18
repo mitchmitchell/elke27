@@ -462,7 +462,7 @@ def _resolve_link_total_timeout_s(
         warnings.warn(
             "linking with timeout_s= applies that value separately to connect, "
             "discovery, and API_LINK; it is deprecated. Use total_timeout_s for one "
-            "overall deadline. It will be removed in elke27 0.8.0 (#216).",
+            "overall deadline. It will be removed in elke27 0.9.0 (#216).",
             DeprecationWarning,
             stacklevel=stacklevel,
         )
