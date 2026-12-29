@@ -646,7 +646,7 @@ def make_area_get_configured_handler(
                 )
                 return True
 
-        outcome = _reconcile_configured_areas(state, payload, now=now())
+        outcome = reconcile_configured_areas(state, payload, now=now())
         if LOG.isEnabledFor(logging.DEBUG):
             LOG.debug(
                 "area.get_configured parsed: block_id=%s block_count=%s ids=%s warnings=%s",
@@ -1174,7 +1174,7 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
     return None
 
 
-def _reconcile_configured_areas(
+def reconcile_configured_areas(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> _ConfiguredOutcome:
     warnings: list[str] = []

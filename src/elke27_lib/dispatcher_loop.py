@@ -26,7 +26,7 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, cast
 
@@ -73,11 +73,15 @@ class PendingRequest:
 class PagedTransferKey:
     """
     Correlation key for paged transfers (ADR-0013).
+
+    ``restart`` counts how many times the transfer a caller started was restarted
+    from block 1 after an abort; a restarted transfer gets a new key.
     """
 
     session_id: int | None
     transfer_id: int
     route: RouteKey
+    restart: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,16 @@ ERR_DOMAIN_MULTI = "domain_multi"
 ERR_UNEXPECTED_VALUE_TYPE = "unexpected_value_type"
 ERR_INVALID_SEQ = "invalid_seq"
 
+PAGED_MAX_RESTARTS = 2
+PAGED_AUTH_ERROR_CODE = 11008
+_FINISHED_PAGED_LIMIT = 64
+
+
+def _block_number(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
 
 def _payload_preview(msg: Mapping[str, Any], *, limit: int = 512) -> str:
     try:
@@ -190,6 +204,7 @@ class Dispatcher:
         self._pending: dict[int, PendingRequest] = {}
         self._paged_routes: dict[RouteKey, PagedRouteSpec] = {}
         self._paged_transfers: dict[PagedTransferKey, PagedTransfer] = {}
+        self._finished_paged: dict[PagedTransferKey, None] = {}
         self._now: Callable[[], float] = now
         self._paged_timeout_s: float = paged_timeout_s
 
@@ -266,12 +281,16 @@ class Dispatcher:
 
     # --- Dispatch API ---
 
-    def dispatch(self, msg: Mapping[str, Any]) -> DispatchResult:
+    def dispatch(self, msg: Mapping[str, Any], *, awaited: bool = False) -> DispatchResult:
         """
         Dispatch a single inbound message dict.
 
         Never raises for unknown/ambiguous routing; returns errors in DispatchResult and emits __error__ handlers.
         Raises TypeError only for programmer error (non-mapping input).
+
+        ``awaited`` tells the dispatcher that a caller outside it (``async_execute``)
+        is waiting for this seq. A paged reply with no open request is dropped either
+        way; ``awaited`` only lowers that log line from WARNING to DEBUG.
         """
         route, route_errors = self._extract_route(msg)
         seq, kind, seq_errors = self._classify_kind(msg)
@@ -321,8 +340,7 @@ class Dispatcher:
         # Abort stale transfers before handling new traffic.
         self._expire_paged_transfers()
 
-        # ADR-0013 paged reassembly (short-circuit partial blocks).
-        paged_msg = self._maybe_reassemble_paged(msg, ctx, response_match)
+        paged_msg = self._maybe_reassemble_paged(msg, ctx, response_match, awaited=awaited)
         if paged_msg is None:
             # Partial block consumed; no handler dispatch.
             if errors:
@@ -352,48 +370,72 @@ class Dispatcher:
         msg: Mapping[str, Any],
         ctx: DispatchContext,
         response_match: PendingRequest | None,
+        *,
+        awaited: bool,
     ) -> Mapping[str, Any] | None:
         route = ctx.route
+        opaque_key = (
+            response_match.opaque
+            if response_match is not None and isinstance(response_match.opaque, PagedTransferKey)
+            else None
+        )
         if route not in self._paged_routes:
-            return msg
+            if opaque_key is None:
+                return msg
+            return self._paged_reply_off_route(msg, opaque_key)
 
         transfer_key = self._paged_transfer_key(route, ctx.session_id, response_match)
         if transfer_key is None:
-            return msg
+            LOG.log(
+                logging.DEBUG if awaited else logging.WARNING,
+                "Paged reply with no open request dropped: route=%s.%s seq=%s",
+                route[0],
+                route[1],
+                ctx.seq,
+            )
+            return None
+        if transfer_key in self._finished_paged:
+            LOG.debug(
+                "Paged reply for a finished transfer dropped: route=%s.%s seq=%s",
+                route[0],
+                route[1],
+                ctx.seq,
+            )
+            return None
 
         payload = self._extract_paged_payload(msg, route)
         if payload is None:
-            return msg
-
-        # Domain-root auth error aborts reassembly and lets handlers surface it.
-        domain_obj = msg.get(route[0])
-        if isinstance(domain_obj, Mapping):
-            domain_map = cast(Mapping[str, Any], domain_obj)
-            error_code = domain_map.get("error_code")
-            if isinstance(error_code, int) and error_code == 11008:
-                self._paged_transfers.pop(transfer_key, None)
-                return msg
-
-        payload_error = payload.get("error_code")
-        if isinstance(payload_error, int) and payload_error == 11008:
-            self._paged_transfers.pop(transfer_key, None)
-            return msg
-
-        block_id = payload.get("block_id")
-        block_count = payload.get("block_count")
-        if not isinstance(block_id, int) or block_id < 1:
-            LOG.warning("paged block missing/invalid block_id for route=%s", route)
+            self._abort_paged(transfer_key, "reply has no payload")
             return None
-        if not isinstance(block_count, int) or block_count < 1:
-            LOG.warning("paged block missing/invalid block_count for route=%s", route)
+
+        domain_obj = msg.get(route[0])
+        domain_code = (
+            cast(Mapping[str, Any], domain_obj).get("error_code")
+            if isinstance(domain_obj, Mapping)
+            else None
+        )
+        error_code = payload.get("error_code", domain_code)
+        if error_code is not None and error_code != 0:
+            if isinstance(error_code, int) and not isinstance(error_code, bool):
+                self._abort_paged(
+                    transfer_key,
+                    f"error_code={error_code}",
+                    restart=error_code != PAGED_AUTH_ERROR_CODE,
+                )
+                return msg
+            self._abort_paged(transfer_key, "invalid error_code")
+            return None
+
+        block_id = _block_number(payload.get("block_id"))
+        block_count = _block_number(payload.get("block_count"))
+        if block_id is None:
+            self._abort_paged(transfer_key, "missing or invalid block_id")
+            return None
+        if block_count is None:
+            self._abort_paged(transfer_key, "missing or invalid block_count")
             return None
         if block_id > block_count:
-            LOG.warning(
-                "paged block_id out of range for route=%s block_id=%s block_count=%s",
-                route,
-                block_id,
-                block_count,
-            )
+            self._abort_paged(transfer_key, f"block_id {block_id} above block_count {block_count}")
             return None
 
         transfer = self._paged_transfers.get(transfer_key)
@@ -406,11 +448,15 @@ class Dispatcher:
                 last_update_at=now,
             )
             self._paged_transfers[transfer_key] = transfer
-        elif transfer.total_count is not None and transfer.total_count != block_count:
-            self._paged_transfers.pop(transfer_key, None)
-            return msg
+        elif transfer.total_count != block_count:
+            self._abort_paged(
+                transfer_key,
+                f"block_count mismatch ({block_count} after {transfer.total_count})",
+            )
+            return None
 
         if block_id in transfer.received_blocks:
+            self._abort_paged(transfer_key, f"duplicate block_id {block_id}")
             return None
 
         transfer.received_blocks[block_id] = payload
@@ -418,44 +464,122 @@ class Dispatcher:
         transfer.requested_blocks.add(block_id)
 
         spec = self._paged_routes[route]
-        if transfer.total_count is None:
-            transfer.total_count = block_count
+        total_count = block_count
+        missing = [
+            bid
+            for bid in range(1, total_count + 1)
+            if bid not in transfer.received_blocks and bid not in transfer.requested_blocks
+        ]
+        if spec.request_block is not None and missing:
+            if not self._request_block(spec.request_block, missing[0], transfer_key):
+                self._abort_paged(transfer_key, f"request for block {missing[0]} failed")
+                return None
+            transfer.requested_blocks.add(missing[0])
 
-        # Request the next missing block, if any, using the transfer key.
-        if spec.request_block is not None and transfer.total_count:
-            for next_block in range(1, transfer.total_count + 1):
-                if next_block in transfer.received_blocks:
-                    continue
-                if next_block in transfer.requested_blocks:
-                    continue
-                try:
-                    spec.request_block(next_block, transfer_key)
-                except Exception as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
-                    LOG.warning(
-                        "Paged request_block failed: route=%s.%s block=%s key=%s error=%s",
-                        route[0],
-                        route[1],
-                        next_block,
-                        transfer_key,
-                        exc,
-                        exc_info=True,
-                    )
-                    break
-                transfer.requested_blocks.add(next_block)
-                break
-
-        if transfer.total_count and len(transfer.received_blocks) < transfer.total_count:
+        if len(transfer.received_blocks) < total_count:
             return None
 
         blocks = [
             PagedBlock(block_id=bid, payload=transfer.received_blocks[bid])
             for bid in sorted(transfer.received_blocks.keys())
         ]
-        merged_payload = spec.merge_fn(blocks, transfer.total_count or len(blocks))
+        merged_payload = spec.merge_fn(blocks, total_count)
         assembled = dict(msg)
         assembled[route[0]] = {route[1]: dict(merged_payload)}
         self._paged_transfers.pop(transfer_key, None)
+        self._mark_paged_finished(transfer_key)
         return assembled
+
+    def _paged_reply_off_route(
+        self, msg: Mapping[str, Any], transfer_key: PagedTransferKey
+    ) -> Mapping[str, Any] | None:
+        if transfer_key in self._finished_paged:
+            return None
+        domain, name = transfer_key.route
+        error_code: object = msg.get("error_code")
+        domain_obj = msg.get(domain)
+        if isinstance(domain_obj, Mapping):
+            domain_map = cast(Mapping[str, Any], domain_obj)
+            inner = domain_map.get(name)
+            inner_code = (
+                cast(Mapping[str, Any], inner).get("error_code")
+                if isinstance(inner, Mapping)
+                else None
+            )
+            error_code = domain_map.get("error_code", inner_code)
+        if isinstance(error_code, int) and not isinstance(error_code, bool) and error_code != 0:
+            self._abort_paged(
+                transfer_key,
+                f"error_code={error_code}",
+                restart=error_code != PAGED_AUTH_ERROR_CODE,
+            )
+            return msg
+        self._abort_paged(transfer_key, "reply has no payload")
+        return None
+
+    def _request_block(
+        self, request_block: PagedRequestBlockFn, block_id: int, transfer_key: PagedTransferKey
+    ) -> bool:
+        try:
+            request_block(block_id, transfer_key)
+        except Exception as exc:  # noqa: BLE001 -- preserve broad except handling intentionally
+            LOG.warning(
+                "Paged request_block failed: route=%s.%s block=%s key=%s error=%s",
+                transfer_key.route[0],
+                transfer_key.route[1],
+                block_id,
+                transfer_key,
+                exc,
+                exc_info=True,
+            )
+            return False
+        return True
+
+    def _abort_paged(
+        self, transfer_key: PagedTransferKey, reason: str, *, restart: bool = True
+    ) -> None:
+        self._paged_transfers.pop(transfer_key, None)
+        self._mark_paged_finished(transfer_key)
+        domain, name = transfer_key.route
+        if not restart:
+            LOG.debug("Paged transfer aborted: route=%s.%s reason=%s", domain, name, reason)
+            return
+        spec = self._paged_routes.get(transfer_key.route)
+        request_block = None if spec is None else spec.request_block
+        if request_block is None or transfer_key.restart >= PAGED_MAX_RESTARTS:
+            LOG.warning(
+                "Paged transfer gave up: route=%s.%s reason=%s restarts=%s",
+                domain,
+                name,
+                reason,
+                transfer_key.restart,
+            )
+            return
+        LOG.info(
+            "Paged transfer aborted, restarting from block 1: route=%s.%s reason=%s",
+            domain,
+            name,
+            reason,
+        )
+        restarted = replace(transfer_key, restart=transfer_key.restart + 1)
+        if not self._request_block(request_block, 1, restarted):
+            self._abort_paged(restarted, "request for block 1 failed")
+
+    def _mark_paged_finished(self, transfer_key: PagedTransferKey) -> None:
+        self._finished_paged[transfer_key] = None
+        while len(self._finished_paged) > _FINISHED_PAGED_LIMIT:
+            del self._finished_paged[next(iter(self._finished_paged))]
+
+    def fail_paged_request(self, transfer_key: PagedTransferKey) -> None:
+        """
+        Abort the transfer of a paged block request that failed for good (ADR-0013).
+
+        Called by the kernel after the request's final transport failure or expired
+        deadline. The transfer restarts from block 1 within its restart budget.
+        """
+        if transfer_key in self._finished_paged:
+            return
+        self._abort_paged(transfer_key, "block request failed")
 
     def _paged_transfer_key(
         self,
@@ -503,6 +627,7 @@ class Dispatcher:
         Abort all in-progress paged transfers (e.g., on disconnect).
         """
         self._paged_transfers.clear()
+        self._finished_paged.clear()
 
     # --- Internal: routing + classification ---
 

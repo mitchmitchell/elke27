@@ -342,11 +342,11 @@ def test_area_configured_helpers() -> None:
     logging.getLogger("elke27_lib.handlers.area").setLevel(logging.DEBUG)
     warnings: list[str] = []
     payload = {"configured": [1, 2], "block_id": 1, "block_count": 1}
-    outcome = area_handler._reconcile_configured_areas(state, payload, now=10.0)
+    outcome = area_handler.reconcile_configured_areas(state, payload, now=10.0)
     assert outcome.configured_ids == (1, 2)
 
     state.table_info_by_domain["area"] = {"table_elements": 1}
-    outcome = area_handler._reconcile_configured_areas(state, payload, now=10.0)
+    outcome = area_handler.reconcile_configured_areas(state, payload, now=10.0)
     assert outcome.configured_ids == (1,)
 
     warnings.clear()

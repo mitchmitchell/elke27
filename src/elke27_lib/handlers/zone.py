@@ -149,7 +149,7 @@ def make_zone_get_configured_handler(
             )
             return True
 
-        outcome = _reconcile_configured_zones(state, payload, now=now())
+        outcome = reconcile_configured_zones(state, payload, now=now())
         if outcome.configured_ids:
             emit(
                 ZoneConfiguredUpdated(
@@ -862,7 +862,7 @@ def make_zone_get_def_flags_handler(state: PanelState, emit: EmitFn, now: NowFn)
     return handler_zone_get_def_flags
 
 
-def _reconcile_configured_zones(
+def reconcile_configured_zones(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> _ConfiguredOutcome:
     warnings: list[str] = []

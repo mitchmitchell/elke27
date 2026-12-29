@@ -184,17 +184,7 @@ def make_lock_get_configured_handler(state: PanelState, emit: EmitFn, now: NowFn
             )
             return True
 
-        ids = _extract_configured_ids(payload, ("locks", "lock_ids", "configured_locks"))
-        table_info = _as_mapping(state.table_info_by_domain.get("lock"))
-        if table_info is not None:
-            max_id = table_info.get("table_elements")
-            if isinstance(max_id, int) and max_id >= 1:
-                ids = [entity_id for entity_id in ids if entity_id <= max_id]
-
-        inv = state.inventory
-        inv.configured_locks = set(ids)
-        inv.configured_locks_complete = True
-        state.panel.last_message_at = now()
+        ids = list(reconcile_configured_locks(state, payload, now=now()))
 
         emit(
             LockConfiguredUpdated(
@@ -471,3 +461,20 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
             return int(text)
     LOG.warning("%s.get_table_info table_csm has non-int value %r.", domain, value)
     return None
+
+
+def reconcile_configured_locks(
+    state: PanelState, payload: Mapping[str, Any], *, now: float
+) -> tuple[int, ...]:
+    """Apply a complete configured lock list to the inventory and mark it complete."""
+    ids = _extract_configured_ids(payload, ("locks", "lock_ids", "configured_locks"))
+    table_info = _as_mapping(state.table_info_by_domain.get("lock"))
+    if table_info is not None:
+        max_id = table_info.get("table_elements")
+        if isinstance(max_id, int) and max_id >= 1:
+            ids = [entity_id for entity_id in ids if entity_id <= max_id]
+    inv = state.inventory
+    inv.configured_locks = set(ids)
+    inv.configured_locks_complete = True
+    state.panel.last_message_at = now
+    return tuple(sorted(ids))

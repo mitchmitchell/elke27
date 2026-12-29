@@ -7,14 +7,16 @@ no threads; every reply and status report is handed to the client on the running
 event loop.
 
 Areas and zones are scripted with ``SimulatedArea`` and ``SimulatedZone``. Every
-other domain is configured empty.
+other domain is configured empty. Configured lists are paged like a real panel's,
+``configured_page_size`` ids per block (16 by default). ``set_reply_filter`` and
+``send`` let a test delay, change, repeat or drop replies.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
@@ -76,6 +78,7 @@ _CSM_FIELDS = (
 
 _Body = dict[str, Any]
 _Route = Callable[[Mapping[str, Any]], _Body]
+_ReplyFilter = Callable[[Mapping[str, Any], Mapping[str, Any]], Sequence[Mapping[str, Any]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +182,8 @@ class SimulatedPanel:
 
     ``serial`` is reported as ``sn`` in ``control.get_version_info``. With ``None`` the
     panel reports a placeholder serial, which the client treats as unknown.
+
+    ``configured_page_size`` is the number of ids in each ``get_configured`` block.
     """
 
     def __init__(
@@ -187,7 +192,12 @@ class SimulatedPanel:
         areas: Mapping[int, SimulatedArea],
         zones: Mapping[int, SimulatedZone],
         serial: str | None = None,
+        configured_page_size: int = 16,
     ) -> None:
+        if configured_page_size < 1:
+            raise ValueError("configured_page_size must be at least 1.")
+        self._page_size = configured_page_size
+        self._reply_filter: _ReplyFilter | None = None
         self._areas = dict(areas)
         self._serial = serial
         self._zones = dict(zones)
@@ -198,6 +208,7 @@ class SimulatedPanel:
         self._idle.set()
         self._routes: dict[tuple[str, str], _Route] = {
             ("control", "get_version_info"): self._version_info,
+            ("system", "r_u_alive"): self._alive,
             ("area", "get_attribs"): self._area_attribs,
             ("area", "get_status"): self._area_request_status,
             ("area", "set_arm_state"): self._set_arm_state,
@@ -247,6 +258,22 @@ class SimulatedPanel:
         )
         self._push("zone", self._zone_status(zone_id))
 
+    def set_reply_filter(self, reply_filter: _ReplyFilter | None) -> None:
+        """Pass every reply through ``reply_filter`` before it is sent; ``None`` stops.
+
+        ``reply_filter(request, reply)`` gets the client's request and the panel's
+        reply, both whole messages with ``seq``, and returns the messages to send now,
+        in order: the reply itself, a changed copy, several messages, or none to hold
+        or drop it. A held reply can be sent later with ``send``. Status reports are
+        not filtered.
+        """
+        self._reply_filter = reply_filter
+
+    def send(self, message: Mapping[str, Any]) -> None:
+        """Send ``message`` unchanged to every connected client, after this returns."""
+        for session in self._live_sessions():
+            self._deliver_soon(session, message)
+
     def drop_link(self) -> None:
         """Drop every connected client's link, as a lost TCP connection would.
 
@@ -279,7 +306,10 @@ class SimulatedPanel:
     def _answer(self, session: _InProcessSession, sent: Mapping[str, Any]) -> None:
         reply = self._reply(session, sent)
         if reply is not None:
-            self._deliver_soon(session, {"seq": sent["seq"], **reply})
+            message = {"seq": sent["seq"], **reply}
+            reply_filter = self._reply_filter
+            for out in [message] if reply_filter is None else reply_filter(sent, message):
+                self._deliver_soon(session, out)
         reports, self._reports_after_reply = self._reports_after_reply, []
         for domain, status in reports:
             self._push(domain, status)
@@ -320,13 +350,18 @@ class SimulatedPanel:
         }
 
     def _configured(self, domain: str, payload: Mapping[str, Any]) -> _Body:
-        ids = {"area": self._areas, "zone": self._zones}.get(domain, {})
+        ids = sorted({"area": self._areas, "zone": self._zones}.get(domain, {}))
+        block_id = payload.get("block_id", 1)
+        start = (block_id - 1) * self._page_size
         return {
-            _CONFIGURED_KEYS[domain]: sorted(ids),
-            "block_id": payload.get("block_id", 1),
-            "block_count": 1,
+            _CONFIGURED_KEYS[domain]: ids[start : start + self._page_size],
+            "block_id": block_id,
+            "block_count": max(1, -(-len(ids) // self._page_size)),
             "error_code": _OK,
         }
+
+    def _alive(self, payload: Mapping[str, Any]) -> _Body:
+        return {"error_code": _OK}
 
     def _authenticate(self, seq: int, session_id: int) -> _Body:
         return {

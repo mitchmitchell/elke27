@@ -116,6 +116,8 @@ class _ReconnectSession:
         self.on_message: Any = None
         self.on_disconnected: Any = None
         self.on_idle: Any = None
+        self.sent: list[dict[str, Any]] = []
+        self.answered: set[int] = set()
         _ReconnectSession.instances.append(self)
 
     def connect(self) -> session_mod.SessionInfo:
@@ -131,7 +133,7 @@ class _ReconnectSession:
         return None
 
     def send_json(self, msg: dict[str, Any], **_kwargs: object) -> None:
-        del msg
+        self.sent.append(msg)
 
     def close(self) -> None:
         self.state = session_mod.SessionState.DISCONNECTED
@@ -139,17 +141,27 @@ class _ReconnectSession:
     def panel_says(self, msg: dict[str, Any]) -> None:
         self.on_message(msg)
 
+    def panel_answers(self, domain: str, command: str, body: dict[str, Any]) -> None:
+        """Answer queued requests in order with empty acks until ``domain.command`` is sent."""
+        while True:
+            request = next(m for m in self.sent if m["seq"] not in self.answered)
+            self.answered.add(request["seq"])
+            if command in request.get(domain, {}):
+                self.on_message({"seq": request["seq"], domain: {command: body}})
+                return
+            ((other, verbs),) = (
+                (k, v) for k, v in request.items() if k not in ("seq", "session_id")
+            )
+            ((verb, _payload),) = verbs.items()
+            self.on_message({"seq": request["seq"], other: {verb: {"error_code": 0}}})
+
 
 def _panel_bootstrap(session: _ReconnectSession) -> None:
     """Inventory plus one get_status per configured item; identical in every session."""
-    session.panel_says(
-        {"area": {"get_configured": {"areas": [1], "block_id": 1, "block_count": 1}}}
-    )
-    session.panel_says(
-        {"zone": {"get_configured": {"zones": [1], "block_id": 1, "block_count": 1}}}
-    )
-    session.panel_says(
-        {"output": {"get_configured": {"outputs": [3], "block_id": 1, "block_count": 1}}}
+    session.panel_answers("area", "get_configured", {"areas": [1], "block_id": 1, "block_count": 1})
+    session.panel_answers("zone", "get_configured", {"zones": [1], "block_id": 1, "block_count": 1})
+    session.panel_answers(
+        "output", "get_configured", {"outputs": [3], "block_id": 1, "block_count": 1}
     )
     session.panel_says(
         {"area": {"get_status": {"area_id": 1, "arm_state": "DISARMED", "ready_status": "READY"}}}

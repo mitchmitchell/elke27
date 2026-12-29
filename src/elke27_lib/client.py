@@ -170,8 +170,14 @@ from .handlers.area import (
     area_alarm_active,
     clear_all_area_exit_delay_pending,
     make_area_configured_merge,
+    reconcile_configured_areas,
 )
-from .handlers.zone import make_zone_configured_merge
+from .handlers.barrier import reconcile_configured_barriers
+from .handlers.light import reconcile_configured_lights
+from .handlers.lock import reconcile_configured_locks
+from .handlers.output import reconcile_configured_outputs
+from .handlers.tstat import reconcile_configured_tstats
+from .handlers.zone import make_zone_configured_merge, reconcile_configured_zones
 from .kernel_loop import (
     DiscoverResult,
     E27Kernel,
@@ -205,7 +211,7 @@ from .session_thread import (
     SessionProtocolError,
 )
 from .states import BarrierState as StateBarrierState
-from .states import PanelState, update_csm_snapshot
+from .states import InventoryState, PanelState, update_csm_snapshot
 from .tstat_units import decode_value as decode_tstat_value
 from .types import (
     AreaState as V2AreaState,
@@ -546,6 +552,60 @@ if _MISSING_REPLY_PUBLICATION_COMMAND_KEYS:
         "Reply publication command keys missing from COMMANDS registry: "
         + ", ".join(sorted(_MISSING_REPLY_PUBLICATION_COMMAND_KEYS))
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ConfiguredInventory:
+    command_key: str
+    list_key: str
+    reconcile: Callable[..., object]
+    loaded: Callable[[InventoryState], bool]
+
+
+_CONFIGURED_INVENTORY_FOR_ATTRIBS: Mapping[str, _ConfiguredInventory] = {
+    "area_get_attribs": _ConfiguredInventory(
+        "area_get_configured",
+        "areas",
+        reconcile_configured_areas,
+        lambda inv: bool(inv.configured_areas) or inv.configured_areas_complete,
+    ),
+    "zone_get_attribs": _ConfiguredInventory(
+        "zone_get_configured",
+        "zones",
+        reconcile_configured_zones,
+        lambda inv: bool(inv.configured_zones) or inv.configured_zones_complete,
+    ),
+    "output_get_attribs": _ConfiguredInventory(
+        "output_get_configured",
+        "outputs",
+        reconcile_configured_outputs,
+        lambda inv: bool(inv.configured_outputs) or inv.configured_outputs_complete,
+    ),
+    "light_get_attribs": _ConfiguredInventory(
+        "light_get_configured",
+        "lights",
+        reconcile_configured_lights,
+        lambda inv: bool(inv.configured_lights) or inv.configured_lights_complete,
+    ),
+    "barrier_get_attribs": _ConfiguredInventory(
+        "barrier_get_configured",
+        "barriers",
+        reconcile_configured_barriers,
+        lambda inv: bool(inv.configured_barriers) or inv.configured_barriers_complete,
+    ),
+    "lock_get_attribs": _ConfiguredInventory(
+        "lock_get_configured",
+        "locks",
+        reconcile_configured_locks,
+        lambda inv: bool(inv.configured_locks) or inv.configured_locks_complete,
+    ),
+    "tstat_get_attribs": _ConfiguredInventory(
+        "tstat_get_configured",
+        "tstats",
+        reconcile_configured_tstats,
+        lambda inv: bool(inv.configured_tstats) or inv.configured_tstats_complete,
+    ),
+}
 
 
 class Elke27Client:
@@ -3519,107 +3579,11 @@ class Elke27Client:
                 return _err(Elke27InvalidArgument("PIN must be a non-empty digit string."))
 
         if spec.response_mode == "single":
-            if spec.key == "area_get_attribs":
-                configured = self._kernel.state.inventory.configured_areas
-                if not configured:
-                    configured_result = await self.async_execute("area_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("area_get_configured failed.")
-                        )
-            if spec.key == "zone_get_attribs":
-                configured = self._kernel.state.inventory.configured_zones
-                if not configured:
-                    configured_result = await self.async_execute("zone_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("zone_get_configured failed.")
-                        )
-            if spec.key == "output_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_outputs and not inv.configured_outputs_complete:
-                    configured_result = await self.async_execute("output_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error
-                            or ProtocolError("output_get_configured failed.")
-                        )
-                    outputs = (
-                        configured_result.data.get("outputs") if configured_result.data else None
-                    )
-                    if isinstance(outputs, list):
-                        outputs_list = cast(list[object], outputs)
-                        inv.configured_outputs = {
-                            item for item in outputs_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_outputs_complete = True
-            if spec.key == "light_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_lights and not inv.configured_lights_complete:
-                    configured_result = await self.async_execute("light_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("light_get_configured failed.")
-                        )
-                    lights = (
-                        configured_result.data.get("lights") if configured_result.data else None
-                    )
-                    if isinstance(lights, list):
-                        lights_list = cast(list[object], lights)
-                        inv.configured_lights = {
-                            item for item in lights_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_lights_complete = True
-            if spec.key == "barrier_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_barriers and not inv.configured_barriers_complete:
-                    configured_result = await self.async_execute("barrier_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error
-                            or ProtocolError("barrier_get_configured failed.")
-                        )
-                    barriers = (
-                        configured_result.data.get("barriers") if configured_result.data else None
-                    )
-                    if isinstance(barriers, list):
-                        barriers_list = cast(list[object], barriers)
-                        inv.configured_barriers = {
-                            item for item in barriers_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_barriers_complete = True
-            if spec.key == "lock_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_locks and not inv.configured_locks_complete:
-                    configured_result = await self.async_execute("lock_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("lock_get_configured failed.")
-                        )
-                    locks = configured_result.data.get("locks") if configured_result.data else None
-                    if isinstance(locks, list):
-                        locks_list = cast(list[object], locks)
-                        inv.configured_locks = {
-                            item for item in locks_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_locks_complete = True
-            if spec.key == "tstat_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_tstats and not inv.configured_tstats_complete:
-                    configured_result = await self.async_execute("tstat_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("tstat_get_configured failed.")
-                        )
-                    tstats = (
-                        configured_result.data.get("tstats") if configured_result.data else None
-                    )
-                    if isinstance(tstats, list):
-                        tstats_list = cast(list[object], tstats)
-                        inv.configured_tstats = {
-                            item for item in tstats_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_tstats_complete = True
+            configured_inventory = _CONFIGURED_INVENTORY_FOR_ATTRIBS.get(spec.key)
+            if configured_inventory is not None:
+                configured_error = await self._load_configured_inventory(configured_inventory)
+                if configured_error is not None:
+                    return _err(configured_error)
             if spec.key == "user_get_attribs":
                 inv = self._kernel.state.inventory
                 if not inv.configured_users and not inv.configured_users_complete:
@@ -3921,8 +3885,13 @@ class Elke27Client:
                             f"of {MAX_PAGED_BLOCK_COUNT}."
                         )
                     )
-            elif response_block_count is not None and response_block_count != block_count:
-                return _err(ProtocolError(f"{command_key} block_count mismatch in response."))
+            else:
+                if response_block_count is None:
+                    return _err(ProtocolError(f"{command_key} missing block_count in response."))
+                if response_block_count != block_count:
+                    return _err(ProtocolError(f"{command_key} block_count mismatch in response."))
+                if response_payload.get(spec.block_field) != block_id:
+                    return _err(ProtocolError(f"{command_key} block_id mismatch in response."))
 
             blocks.append(PagedBlock(block_id=block_id, payload=response_payload))
 
@@ -3936,6 +3905,20 @@ class Elke27Client:
             return _err(ProtocolError(f"{command_key} merge failed: {exc}"))
 
         return _ok(merged_payload)
+
+    async def _load_configured_inventory(
+        self, configured: _ConfiguredInventory
+    ) -> BaseException | None:
+        inv = self._kernel.state.inventory
+        if configured.loaded(inv):
+            return None
+        result = await self.async_execute(configured.command_key)
+        if not result.ok:
+            return result.error or ProtocolError(f"{configured.command_key} failed.")
+        merged = result.data
+        if merged is not None and isinstance(merged.get(configured.list_key), list):
+            configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
+        return None
 
     def _request_authenticate(
         self,
@@ -4392,18 +4375,30 @@ def _merge_output_status_strings(blocks: list[PagedBlock], block_count: int) -> 
     return {"status": "".join(status_parts), "block_count": block_count}
 
 
-def _merge_configured_outputs(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("outputs", "output_ids", "configured_outputs", "configured_output_ids")
-    merged: list[int] = []
+def _merge_ids(
+    blocks: list[PagedBlock], block_count: int, list_key: str, keys: tuple[str, ...]
+) -> Mapping[str, Any]:
+    """Merge configured ids under any of ``keys``; omit ``list_key`` when no block has a list."""
+    found = False
+    merged: set[int] = set()
     for block in blocks:
         for key in keys:
             value = block.payload.get(key)
             if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"outputs": sorted(set(merged)), "block_count": block_count}
+                found = True
+                merged.update(item for item in cast(list[object], value) if isinstance(item, int))
+    if not found:
+        return {"block_count": block_count}
+    return {list_key: sorted(merged), "block_count": block_count}
+
+
+def _merge_configured_outputs(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
+    return _merge_ids(
+        blocks,
+        block_count,
+        "outputs",
+        ("outputs", "output_ids", "configured_outputs", "configured_output_ids"),
+    )
 
 
 def _merge_configured_users(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
@@ -4421,59 +4416,39 @@ def _merge_configured_users(blocks: list[PagedBlock], block_count: int) -> Mappi
 
 
 def _merge_configured_lights(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("lights", "light_ids", "configured_lights", "configured_light_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"lights": sorted(set(merged)), "block_count": block_count}
+    return _merge_ids(
+        blocks,
+        block_count,
+        "lights",
+        ("lights", "light_ids", "configured_lights", "configured_light_ids"),
+    )
 
 
 def _merge_configured_barriers(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("barriers", "barrier_ids", "configured_barriers", "configured_barrier_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"barriers": sorted(set(merged)), "block_count": block_count}
+    return _merge_ids(
+        blocks,
+        block_count,
+        "barriers",
+        ("barriers", "barrier_ids", "configured_barriers", "configured_barrier_ids"),
+    )
 
 
 def _merge_configured_locks(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("locks", "lock_ids", "configured_locks", "configured_lock_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"locks": sorted(set(merged)), "block_count": block_count}
+    return _merge_ids(
+        blocks,
+        block_count,
+        "locks",
+        ("locks", "lock_ids", "configured_locks", "configured_lock_ids"),
+    )
 
 
 def _merge_configured_tstats(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("tstats", "tstat_ids", "configured_tstats", "configured_tstat_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"tstats": sorted(set(merged)), "block_count": block_count}
+    return _merge_ids(
+        blocks,
+        block_count,
+        "tstats",
+        ("tstats", "tstat_ids", "configured_tstats", "configured_tstat_ids"),
+    )
 
 
 def _merge_configured_keypads(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:

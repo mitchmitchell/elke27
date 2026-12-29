@@ -1,3 +1,42 @@
+  Paged Inventory Completeness (unreleased)
+
+  - Paged ``get_configured`` (#236, Elk-E27 #172): a paged list for areas, zones,
+    outputs, lights, barriers, locks or thermostats could be delivered as complete
+    with blocks missing, so a zone (for example zone 40) could disappear from the
+    inventory until the next full refresh. The dispatcher now follows the amended
+    ADR-0013 for all seven routes:
+
+    - Only correlated blocks are reassembled. A paged reply that matches no open
+      request is dropped with a WARNING (DEBUG for ``async_execute`` replies) and
+      never reaches a handler.
+    - A paged request waiting to be resent after a transport failure keeps its
+      correlation, so a late reply to the earlier attempt is accepted and the resend
+      is cancelled (ADR-0111 note).
+    - A non-zero ``error_code`` (in the payload or at the domain root) aborts the
+      transfer and reaches the handler as before. A mismatched or missing
+      ``block_count``, a missing or invalid ``block_id``, a ``block_id`` above
+      ``block_count``, a duplicate block, a reply with no payload, and a block
+      request that finally fails each abort the transfer without reaching a handler.
+      Out-of-order blocks still assemble.
+    - An aborted transfer restarts from block 1 at most twice per refresh (an
+      authorization error, 11008, is never restarted). Restarts log at INFO; when
+      the budget runs out one WARNING (``Paged transfer gave up: route=...``) is
+      logged and the inventory is left as it was. READY is not reported unless the
+      area, zone and output lists complete.
+  - ``async_execute`` paging now rejects a later block with a missing
+    ``block_count`` or a ``block_id`` other than the one requested. Its raw blocks no
+    longer reach the handlers; the ``area``, ``zone``, ``output``, ``light``,
+    ``barrier``, ``lock`` and ``tstat`` ``*_get_attribs`` calls load an empty inventory
+    by applying the merged list, and only when the list is present.
+  - ``async_execute`` for ``output_get_configured``, ``light_get_configured``,
+    ``barrier_get_configured``, ``lock_get_configured`` and ``tstat_get_configured``
+    now leaves the list key out of its result when no block carried a list (it
+    returned an empty list), so a reply without a list no longer marks that
+    inventory complete.
+  - ``SimulatedPanel`` pages its configured lists (new keyword
+    ``configured_page_size``, 16 by default), answers ``system.r_u_alive``, and has
+    two new methods for tests: ``set_reply_filter`` and ``send``.
+
   Testing API, CSM Refresh, Sdist Test Guards (0.8.0, 2026-12-18)
 
   - Testing API (#229, Elk-E27 #249): new public module ``elke27_lib.testing``

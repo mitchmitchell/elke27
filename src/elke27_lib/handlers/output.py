@@ -207,17 +207,7 @@ def make_output_get_configured_handler(state: PanelState, emit: EmitFn, now: Now
             )
             return True
 
-        inv = state.inventory
-        ids = _extract_configured_output_ids(payload)
-        table_info = _as_mapping(state.table_info_by_domain.get("output"))
-        if table_info is not None:
-            max_id = table_info.get("table_elements")
-            if isinstance(max_id, int) and max_id >= 1:
-                ids = [output_id for output_id in ids if output_id <= max_id]
-
-        inv.configured_outputs = set(ids)
-        inv.configured_outputs_complete = True
-        state.panel.last_message_at = now()
+        ids = list(reconcile_configured_outputs(state, payload, now=now()))
 
         emit(
             OutputConfiguredUpdated(
@@ -623,3 +613,20 @@ def _apply_output_attribs(
 def _extract_int(payload: Mapping[str, Any], key: str) -> int | None:
     value = payload.get(key)
     return value if isinstance(value, int) else None
+
+
+def reconcile_configured_outputs(
+    state: PanelState, payload: Mapping[str, Any], *, now: float
+) -> tuple[int, ...]:
+    """Apply a complete configured output list to the inventory and mark it complete."""
+    ids = _extract_configured_output_ids(payload)
+    table_info = _as_mapping(state.table_info_by_domain.get("output"))
+    if table_info is not None:
+        max_id = table_info.get("table_elements")
+        if isinstance(max_id, int) and max_id >= 1:
+            ids = [output_id for output_id in ids if output_id <= max_id]
+    inv = state.inventory
+    inv.configured_outputs = set(ids)
+    inv.configured_outputs_complete = True
+    state.panel.last_message_at = now
+    return tuple(sorted(ids))

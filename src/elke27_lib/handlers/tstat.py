@@ -228,17 +228,7 @@ def make_tstat_get_configured_handler(state: PanelState, emit: EmitFn, now: NowF
             )
             return True
 
-        ids = _extract_configured_tstat_ids(payload)
-        table_info = _as_mapping(state.table_info_by_domain.get("tstat"))
-        if table_info is not None:
-            max_id = table_info.get("table_elements")
-            if isinstance(max_id, int) and max_id >= 1:
-                ids = [tstat_id for tstat_id in ids if tstat_id <= max_id]
-
-        inv = state.inventory
-        inv.configured_tstats = set(ids)
-        inv.configured_tstats_complete = True
-        state.panel.last_message_at = now()
+        ids = list(reconcile_configured_tstats(state, payload, now=now()))
 
         emit(
             TstatConfiguredUpdated(
@@ -561,3 +551,20 @@ def _apply_tstat_attribs(tstat: TstatState, payload: Mapping[str, Any], changed:
         if tstat.fields.get(key) != value:
             tstat.fields[key] = value
             changed.add(key)
+
+
+def reconcile_configured_tstats(
+    state: PanelState, payload: Mapping[str, Any], *, now: float
+) -> tuple[int, ...]:
+    """Apply a complete configured tstat list to the inventory and mark it complete."""
+    ids = _extract_configured_tstat_ids(payload)
+    table_info = _as_mapping(state.table_info_by_domain.get("tstat"))
+    if table_info is not None:
+        max_id = table_info.get("table_elements")
+        if isinstance(max_id, int) and max_id >= 1:
+            ids = [tstat_id for tstat_id in ids if tstat_id <= max_id]
+    inv = state.inventory
+    inv.configured_tstats = set(ids)
+    inv.configured_tstats_complete = True
+    state.panel.last_message_at = now
+    return tuple(sorted(ids))
