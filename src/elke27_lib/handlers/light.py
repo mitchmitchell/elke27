@@ -479,8 +479,10 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
 def reconcile_configured_lights(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> tuple[int, ...]:
-    """Apply a complete configured light list to the inventory and mark it complete."""
-    ids = configured_ids(payload, "light") or []
+    """Apply a complete configured light list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "light")
+    if ids is None:
+        return ()
     table_info = _as_mapping(state.table_info_by_domain.get("light"))
     if table_info is not None:
         max_id = table_info.get("table_elements")

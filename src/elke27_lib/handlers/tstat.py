@@ -541,8 +541,10 @@ def _apply_tstat_attribs(tstat: TstatState, payload: Mapping[str, Any], changed:
 def reconcile_configured_tstats(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> tuple[int, ...]:
-    """Apply a complete configured tstat list to the inventory and mark it complete."""
-    ids = configured_ids(payload, "tstat") or []
+    """Apply a complete configured tstat list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "tstat")
+    if ids is None:
+        return ()
     table_info = _as_mapping(state.table_info_by_domain.get("tstat"))
     if table_info is not None:
         max_id = table_info.get("table_elements")

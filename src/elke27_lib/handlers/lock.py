@@ -450,8 +450,10 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
 def reconcile_configured_locks(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> tuple[int, ...]:
-    """Apply a complete configured lock list to the inventory and mark it complete."""
-    ids = configured_ids(payload, "lock") or []
+    """Apply a complete configured lock list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "lock")
+    if ids is None:
+        return ()
     table_info = _as_mapping(state.table_info_by_domain.get("lock"))
     if table_info is not None:
         max_id = table_info.get("table_elements")

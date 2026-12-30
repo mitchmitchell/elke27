@@ -729,7 +729,7 @@ def make_area_configured_merge(
         warnings: list[str] = []
         merged_ids: list[int] = []
         for block in blocks:
-            if not any(key in block.payload for key in _AREA_LIST_KEYS):
+            if all(block.payload.get(key) is None for key in _AREA_LIST_KEYS):
                 raise PagedBlockError(f"block {block.block_id} has no areas list")
             ids = _extract_configured_area_ids(block.payload, warnings)
             block_size = _configured_block_size(block.payload, state, block_count, domain="area")

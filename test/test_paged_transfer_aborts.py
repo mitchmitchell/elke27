@@ -24,10 +24,16 @@ from elke27_lib.dispatcher_loop import (
     PagedTransferKey,
     PendingRequest,
 )
+from elke27_lib.handlers.barrier import reconcile_configured_barriers
 from elke27_lib.handlers.configured_lists import merge_configured_ids
+from elke27_lib.handlers.light import reconcile_configured_lights
+from elke27_lib.handlers.lock import reconcile_configured_locks
+from elke27_lib.handlers.output import reconcile_configured_outputs
+from elke27_lib.handlers.tstat import reconcile_configured_tstats
 from elke27_lib.kernel_loop import E27Kernel
 from elke27_lib.linking_thread import E27Identity
 from elke27_lib.session_thread import Session, SessionConfig, SessionInfo, SessionState
+from elke27_lib.states import PanelState
 from elke27_lib.types import LinkKeys
 
 PAGED = ("zone", "get_configured")
@@ -265,6 +271,36 @@ def test_merge_configured_ids_rejects_a_block_without_a_list() -> None:
 
     with pytest.raises(PagedBlockError, match="block 2 has no locks list"):
         merge_configured_ids(blocks, 2, "lock")
+
+
+RECONCILERS: dict[str, Callable[..., tuple[int, ...]]] = {
+    "outputs": reconcile_configured_outputs,
+    "lights": reconcile_configured_lights,
+    "barriers": reconcile_configured_barriers,
+    "locks": reconcile_configured_locks,
+    "tstats": reconcile_configured_tstats,
+}
+
+
+@pytest.mark.parametrize("plural", sorted(RECONCILERS))
+def test_reconcile_without_a_list_leaves_the_inventory_unknown(plural: str) -> None:
+    state = PanelState()
+
+    ids = RECONCILERS[plural](state, {"block_count": 1, "error_code": 0}, now=1.0)
+
+    assert ids == ()
+    assert getattr(state.inventory, f"configured_{plural}") == set()
+    assert getattr(state.inventory, f"configured_{plural}_complete") is False
+
+
+@pytest.mark.parametrize("plural", sorted(RECONCILERS))
+def test_reconcile_with_an_empty_list_marks_the_inventory_complete(plural: str) -> None:
+    state = PanelState()
+
+    ids = RECONCILERS[plural](state, {plural: [], "block_count": 1}, now=1.0)
+
+    assert ids == ()
+    assert getattr(state.inventory, f"configured_{plural}_complete") is True
 
 
 def test_failed_request_for_a_finished_transfer_is_ignored() -> None:

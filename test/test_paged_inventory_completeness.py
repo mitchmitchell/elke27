@@ -306,6 +306,7 @@ MALFORMED: dict[str, Callable[[Message], Message]] = {
     "no_payload": lambda reply: {"seq": reply["seq"], "zone": {"get_configured": None}},
     "invalid_error_code": lambda reply: _with(reply, error_code="5"),
     "no_id_list": lambda reply: _without(reply, "zones"),
+    "null_id_list": lambda reply: _with(reply, zones=None),
 }
 
 
@@ -426,12 +427,15 @@ async def test_async_execute_rejects_a_block_without_its_zone_list() -> None:
     await client.async_disconnect()
 
 
-async def test_area_block_without_its_list_restarts_and_completes() -> None:
+@pytest.mark.parametrize("null", [False, True], ids=["missing", "null"])
+async def test_area_block_without_its_list_restarts_and_completes(null: bool) -> None:
     area_route = ("area", "get_configured")
 
     def drop_areas(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
         payload = _payload(reply, area_route)
         kept = {k: v for k, v in payload.items() if occurrence > 1 or k != "areas"}
+        if null and occurrence == 1:
+            kept["areas"] = None
         return [{**reply, area_route[0]: {area_route[1]: kept}}]
 
     script = PagedScript(drop_areas, route=area_route)

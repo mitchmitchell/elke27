@@ -603,8 +603,10 @@ def _extract_int(payload: Mapping[str, Any], key: str) -> int | None:
 def reconcile_configured_outputs(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> tuple[int, ...]:
-    """Apply a complete configured output list to the inventory and mark it complete."""
-    ids = configured_ids(payload, "output") or []
+    """Apply a complete configured output list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "output")
+    if ids is None:
+        return ()
     table_info = _as_mapping(state.table_info_by_domain.get("output"))
     if table_info is not None:
         max_id = table_info.get("table_elements")

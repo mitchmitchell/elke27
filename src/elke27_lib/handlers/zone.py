@@ -223,7 +223,7 @@ def make_zone_configured_merge(
         warnings: list[str] = []
         merged_ids: list[int] = []
         for block in blocks:
-            if not any(key in block.payload for key in _ZONE_LIST_KEYS):
+            if all(block.payload.get(key) is None for key in _ZONE_LIST_KEYS):
                 raise PagedBlockError(f"block {block.block_id} has no zones list")
             ids = _extract_configured_zone_ids(block.payload, warnings)
             merged_ids.extend(ids)
