@@ -84,6 +84,10 @@ class PagedTransferKey:
     restart: int = 0
 
 
+class PagedBlockError(ValueError):
+    """A merge rejects a block, for example one without its id list; the transfer aborts."""
+
+
 @dataclass(frozen=True)
 class PagedBlock:
     block_id: int
@@ -104,7 +108,7 @@ class PagedRouteSpec:
 @dataclass
 class PagedTransfer:
     key: PagedTransferKey
-    total_count: int | None
+    total_count: int
     created_at: float
     last_update_at: float
     received_blocks: dict[int, Mapping[str, Any]] = field(default_factory=dict)
@@ -408,13 +412,7 @@ class Dispatcher:
             self._abort_paged(transfer_key, "reply has no payload")
             return None
 
-        domain_obj = msg.get(route[0])
-        domain_code = (
-            cast(Mapping[str, Any], domain_obj).get("error_code")
-            if isinstance(domain_obj, Mapping)
-            else None
-        )
-        error_code = payload.get("error_code", domain_code)
+        error_code = payload.get("error_code")
         if error_code is not None and error_code != 0:
             if isinstance(error_code, int) and not isinstance(error_code, bool):
                 self._abort_paged(
@@ -483,7 +481,11 @@ class Dispatcher:
             PagedBlock(block_id=bid, payload=transfer.received_blocks[bid])
             for bid in sorted(transfer.received_blocks.keys())
         ]
-        merged_payload = spec.merge_fn(blocks, total_count)
+        try:
+            merged_payload = spec.merge_fn(blocks, total_count)
+        except PagedBlockError as exc:
+            self._abort_paged(transfer_key, str(exc))
+            return None
         assembled = dict(msg)
         assembled[route[0]] = {route[1]: dict(merged_payload)}
         self._paged_transfers.pop(transfer_key, None)
@@ -496,18 +498,20 @@ class Dispatcher:
         if transfer_key in self._finished_paged:
             return None
         domain, name = transfer_key.route
-        error_code: object = msg.get("error_code")
         domain_obj = msg.get(domain)
-        if isinstance(domain_obj, Mapping):
-            domain_map = cast(Mapping[str, Any], domain_obj)
-            inner = domain_map.get(name)
-            inner_code = (
-                cast(Mapping[str, Any], inner).get("error_code")
-                if isinstance(inner, Mapping)
-                else None
-            )
-            error_code = domain_map.get("error_code", inner_code)
-        if isinstance(error_code, int) and not isinstance(error_code, bool) and error_code != 0:
+        domain_map = cast(Mapping[str, Any], domain_obj) if isinstance(domain_obj, Mapping) else {}
+        inner = domain_map.get(name)
+        inner_map = cast(Mapping[str, Any], inner) if isinstance(inner, Mapping) else {}
+        codes = (domain_map.get("error_code"), inner_map.get("error_code"), msg.get("error_code"))
+        error_code = next(
+            (
+                code
+                for code in codes
+                if isinstance(code, int) and not isinstance(code, bool) and code
+            ),
+            None,
+        )
+        if error_code is not None:
             self._abort_paged(
                 transfer_key,
                 f"error_code={error_code}",

@@ -305,6 +305,7 @@ MALFORMED: dict[str, Callable[[Message], Message]] = {
     "block_id_above_block_count": lambda reply: _with(reply, block_id=3),
     "no_payload": lambda reply: {"seq": reply["seq"], "zone": {"get_configured": None}},
     "invalid_error_code": lambda reply: _with(reply, error_code="5"),
+    "no_id_list": lambda reply: _without(reply, "zones"),
 }
 
 
@@ -407,8 +408,60 @@ async def test_async_execute_rejects_a_bad_later_block(fault: str) -> None:
 
     assert result.ok is False
     assert isinstance(result.error, ProtocolError)
-    with pytest.raises(ProtocolError, match=message):
-        raise result.error
+    assert message in str(result.error)
+    await client.async_disconnect()
+
+
+async def test_async_execute_rejects_a_block_without_its_zone_list() -> None:
+    panel = _panel()
+    client = await _connect(panel, PagedScript(), [])
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    panel.set_reply_filter(PagedScript(_on_block(2, lambda r: _without(r, "zones"), times=1)))
+
+    result = await client.async_execute("zone_get_configured")
+
+    assert result.ok is False
+    assert isinstance(result.error, ProtocolError)
+    assert "block 2 has no zones list" in str(result.error)
+    await client.async_disconnect()
+
+
+async def test_area_block_without_its_list_restarts_and_completes() -> None:
+    area_route = ("area", "get_configured")
+
+    def drop_areas(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        payload = _payload(reply, area_route)
+        kept = {k: v for k, v in payload.items() if occurrence > 1 or k != "areas"}
+        return [{**reply, area_route[0]: {area_route[1]: kept}}]
+
+    script = PagedScript(drop_areas, route=area_route)
+    client = await _connect(_panel(), script, [])
+
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    inventory = client.get_snapshot().inventory
+    assert inventory is not None
+    assert inventory.areas == frozenset({1})
+    assert script.transfers() == 2
+    await client.async_disconnect()
+
+
+async def test_lights_under_configured_light_ids_complete_the_inventory() -> None:
+    panel = _panel()
+
+    def rename(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        payload = _payload(reply, LIGHT_CONFIGURED)
+        ids = list(range(1, 17)) if block_id == 1 else list(range(17, 21))
+        payload = {k: v for k, v in payload.items() if k != "lights"}
+        payload.update(configured_light_ids=ids, block_id=block_id, block_count=2)
+        return [{**reply, LIGHT_CONFIGURED[0]: {LIGHT_CONFIGURED[1]: payload}}]
+
+    client = await _connect(panel, PagedScript(rename, route=LIGHT_CONFIGURED), [])
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    await panel.settled()
+
+    inventory = client.get_snapshot().inventory
+    assert inventory is not None
+    assert inventory.lights == frozenset(range(1, 21))
     await client.async_disconnect()
 
 

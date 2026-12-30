@@ -131,7 +131,7 @@ class _FakePanel:
         if build is not None:
             reply = build(msg)
         elif name == "get_configured":
-            body = {"block_id": 1, "block_count": 1, "error_code": 0}
+            body = {"block_id": 1, "block_count": 1, "error_code": 0, f"{domain}s": []}
             reply = {"seq": seq, domain: {name: body}}
         else:
             reply = {"seq": seq, domain: {name: {"error_code": 0}}}

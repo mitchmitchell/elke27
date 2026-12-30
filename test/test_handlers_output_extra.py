@@ -15,6 +15,7 @@ from elke27_lib.events import (
     TableCsmChanged,
 )
 from elke27_lib.handlers import output as output_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import OutputState, PanelState
 from test.helpers.dispatch import make_ctx
 
@@ -209,14 +210,14 @@ def test_output_helper_functions() -> None:
     assert output.status == "OFF"
     assert output.on is False
     assert output.fields["extra"] == 1
-    assert output_handler._extract_configured_output_ids({"outputs": [1, 2, 2, 0, "x"]}) == [
+    assert configured_ids({"outputs": [1, 2, 2, 0, "x"]}, "output") == [
         1,
         2,
     ]
-    assert output_handler._extract_configured_output_ids({"output_ids": [3]}) == [3]
-    assert output_handler._extract_configured_output_ids({"configured_outputs": [4]}) == [4]
-    assert output_handler._extract_configured_output_ids({"configured_output_ids": [5]}) == [5]
-    assert output_handler._extract_configured_output_ids({"none": []}) == []
+    assert configured_ids({"output_ids": [3]}, "output") == [3]
+    assert configured_ids({"configured_outputs": [4]}, "output") == [4]
+    assert configured_ids({"configured_output_ids": [5]}, "output") == [5]
+    assert configured_ids({"none": []}, "output") is None
 
     assert output_handler._apply_output_status_char(output, "x") is False
     assert output_handler._apply_output_status_char(output, "1") is True

@@ -26,6 +26,7 @@ from typing import Any, cast
 from elke27_lib.dispatcher_loop import (  # adjust import to your dispatcher module location
     DispatchContext,
     PagedBlock,
+    PagedBlockError,
 )
 from elke27_lib.events import (
     UNSET_AT,
@@ -714,6 +715,9 @@ def make_area_get_configured_handler(
     return handler_area_get_configured
 
 
+_AREA_LIST_KEYS = ("configured_area_ids", "configured_areas", "area_ids", "areas", "configured")
+
+
 def make_area_configured_merge(
     state: PanelState,
 ) -> Callable[[list[PagedBlock], int], Mapping[str, Any]]:
@@ -725,6 +729,8 @@ def make_area_configured_merge(
         warnings: list[str] = []
         merged_ids: list[int] = []
         for block in blocks:
+            if not any(key in block.payload for key in _AREA_LIST_KEYS):
+                raise PagedBlockError(f"block {block.block_id} has no areas list")
             ids = _extract_configured_area_ids(block.payload, warnings)
             block_size = _configured_block_size(block.payload, state, block_count, domain="area")
             ids = _apply_configured_block_offset(
@@ -1259,7 +1265,7 @@ def _extract_configured_area_ids(payload: Mapping[str, Any], warnings: list[str]
         or _coerce_intish(payload.get("block_count")) is not None
     )
 
-    for key in ("configured_area_ids", "configured_areas", "area_ids", "areas", "configured"):
+    for key in _AREA_LIST_KEYS:
         if key in payload:
             candidates.append(payload.get(key))
 

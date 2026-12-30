@@ -28,6 +28,7 @@ from elke27_lib.events import (
     TstatStatusUpdated,
     TstatTableInfoUpdated,
 )
+from elke27_lib.handlers.configured_lists import configured_ids, merge_configured_ids
 from elke27_lib.states import PanelState, TstatState, update_csm_snapshot
 
 EmitFn = Callable[[Event, DispatchContext], None]
@@ -260,11 +261,7 @@ def make_tstat_get_configured_handler(state: PanelState, emit: EmitFn, now: NowF
 
 def make_tstat_configured_merge(_state: PanelState):
     def _merge(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-        merged: set[int] = set()
-        for block in blocks:
-            for tstat_id in _extract_configured_tstat_ids(block.payload):
-                merged.add(tstat_id)
-        return {"tstats": sorted(merged), "block_count": block_count}
+        return merge_configured_ids(blocks, block_count, "tstat")
 
     return _merge
 
@@ -526,18 +523,6 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
     return None
 
 
-def _extract_configured_tstat_ids(payload: Mapping[str, Any]) -> list[int]:
-    keys = ("tstats", "tstat_ids", "configured_tstats", "configured_tstat_ids")
-    for key in keys:
-        value = payload.get(key)
-        if isinstance(value, list):
-            ids = [
-                item for item in cast(list[object], value) if isinstance(item, int) and item >= 1
-            ]
-            return sorted(set(ids))
-    return []
-
-
 def _apply_tstat_attribs(tstat: TstatState, payload: Mapping[str, Any], changed: set[str]) -> None:
     name = payload.get("name")
     if isinstance(name, str):
@@ -557,7 +542,7 @@ def reconcile_configured_tstats(
     state: PanelState, payload: Mapping[str, Any], *, now: float
 ) -> tuple[int, ...]:
     """Apply a complete configured tstat list to the inventory and mark it complete."""
-    ids = _extract_configured_tstat_ids(payload)
+    ids = configured_ids(payload, "tstat") or []
     table_info = _as_mapping(state.table_info_by_domain.get("tstat"))
     if table_info is not None:
         max_id = table_info.get("table_elements")

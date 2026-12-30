@@ -173,6 +173,7 @@ from .handlers.area import (
     reconcile_configured_areas,
 )
 from .handlers.barrier import reconcile_configured_barriers
+from .handlers.configured_lists import merge_configured_ids
 from .handlers.light import reconcile_configured_lights
 from .handlers.lock import reconcile_configured_locks
 from .handlers.output import reconcile_configured_outputs
@@ -557,7 +558,6 @@ if _MISSING_REPLY_PUBLICATION_COMMAND_KEYS:
 @dataclass(frozen=True, slots=True)
 class _ConfiguredInventory:
     command_key: str
-    list_key: str
     reconcile: Callable[..., object]
     loaded: Callable[[InventoryState], bool]
 
@@ -565,43 +565,36 @@ class _ConfiguredInventory:
 _CONFIGURED_INVENTORY_FOR_ATTRIBS: Mapping[str, _ConfiguredInventory] = {
     "area_get_attribs": _ConfiguredInventory(
         "area_get_configured",
-        "areas",
         reconcile_configured_areas,
         lambda inv: bool(inv.configured_areas) or inv.configured_areas_complete,
     ),
     "zone_get_attribs": _ConfiguredInventory(
         "zone_get_configured",
-        "zones",
         reconcile_configured_zones,
         lambda inv: bool(inv.configured_zones) or inv.configured_zones_complete,
     ),
     "output_get_attribs": _ConfiguredInventory(
         "output_get_configured",
-        "outputs",
         reconcile_configured_outputs,
         lambda inv: bool(inv.configured_outputs) or inv.configured_outputs_complete,
     ),
     "light_get_attribs": _ConfiguredInventory(
         "light_get_configured",
-        "lights",
         reconcile_configured_lights,
         lambda inv: bool(inv.configured_lights) or inv.configured_lights_complete,
     ),
     "barrier_get_attribs": _ConfiguredInventory(
         "barrier_get_configured",
-        "barriers",
         reconcile_configured_barriers,
         lambda inv: bool(inv.configured_barriers) or inv.configured_barriers_complete,
     ),
     "lock_get_attribs": _ConfiguredInventory(
         "lock_get_configured",
-        "locks",
         reconcile_configured_locks,
         lambda inv: bool(inv.configured_locks) or inv.configured_locks_complete,
     ),
     "tstat_get_attribs": _ConfiguredInventory(
         "tstat_get_configured",
-        "tstats",
         reconcile_configured_tstats,
         lambda inv: bool(inv.configured_tstats) or inv.configured_tstats_complete,
     ),
@@ -3913,11 +3906,10 @@ class Elke27Client:
         if configured.loaded(inv):
             return None
         result = await self.async_execute(configured.command_key)
-        if not result.ok:
-            return result.error or ProtocolError(f"{configured.command_key} failed.")
         merged = result.data
-        if merged is not None and isinstance(merged.get(configured.list_key), list):
-            configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
+        if not result.ok or merged is None:
+            return result.error or ProtocolError(f"{configured.command_key} failed.")
+        configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
         return None
 
     def _request_authenticate(
@@ -4375,30 +4367,8 @@ def _merge_output_status_strings(blocks: list[PagedBlock], block_count: int) -> 
     return {"status": "".join(status_parts), "block_count": block_count}
 
 
-def _merge_ids(
-    blocks: list[PagedBlock], block_count: int, list_key: str, keys: tuple[str, ...]
-) -> Mapping[str, Any]:
-    """Merge configured ids under any of ``keys``; omit ``list_key`` when no block has a list."""
-    found = False
-    merged: set[int] = set()
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                found = True
-                merged.update(item for item in cast(list[object], value) if isinstance(item, int))
-    if not found:
-        return {"block_count": block_count}
-    return {list_key: sorted(merged), "block_count": block_count}
-
-
 def _merge_configured_outputs(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    return _merge_ids(
-        blocks,
-        block_count,
-        "outputs",
-        ("outputs", "output_ids", "configured_outputs", "configured_output_ids"),
-    )
+    return merge_configured_ids(blocks, block_count, "output")
 
 
 def _merge_configured_users(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
@@ -4416,39 +4386,19 @@ def _merge_configured_users(blocks: list[PagedBlock], block_count: int) -> Mappi
 
 
 def _merge_configured_lights(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    return _merge_ids(
-        blocks,
-        block_count,
-        "lights",
-        ("lights", "light_ids", "configured_lights", "configured_light_ids"),
-    )
+    return merge_configured_ids(blocks, block_count, "light")
 
 
 def _merge_configured_barriers(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    return _merge_ids(
-        blocks,
-        block_count,
-        "barriers",
-        ("barriers", "barrier_ids", "configured_barriers", "configured_barrier_ids"),
-    )
+    return merge_configured_ids(blocks, block_count, "barrier")
 
 
 def _merge_configured_locks(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    return _merge_ids(
-        blocks,
-        block_count,
-        "locks",
-        ("locks", "lock_ids", "configured_locks", "configured_lock_ids"),
-    )
+    return merge_configured_ids(blocks, block_count, "lock")
 
 
 def _merge_configured_tstats(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    return _merge_ids(
-        blocks,
-        block_count,
-        "tstats",
-        ("tstats", "tstat_ids", "configured_tstats", "configured_tstat_ids"),
-    )
+    return merge_configured_ids(blocks, block_count, "tstat")
 
 
 def _merge_configured_keypads(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:

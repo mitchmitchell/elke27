@@ -5,7 +5,6 @@ import logging
 import pytest
 
 from elke27_lib.dispatcher_loop import (
-    DispatchContext,
     Dispatcher,
     MessageKind,
     PagedRouteSpec,
@@ -132,109 +131,6 @@ def test_expire_paged_transfers_and_abort() -> None:
     assert dispatcher._paged_transfers == {}
 
 
-def test_maybe_reassemble_paged_branches(monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = Dispatcher()
-    route = ("zone", "get_configured")
-    dispatcher.register_paged(route, merge_fn=lambda blocks, total: {"blocks": len(blocks)})
-
-    ctx = DispatchContext(
-        kind=MessageKind.DIRECTED,
-        seq=1,
-        session_id=1,
-        route=route,
-        classification="RESPONSE",
-        response_match=None,
-        raw_route=route,
-    )
-    response_match = PendingRequest(seq=1)
-    seqs = iter(range(10, 100))
-    msg = {"zone": {"get_configured": {"block_id": 0}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is None
-    )
-
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 0}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is None
-    )
-
-    msg = {"zone": {"get_configured": {"block_id": 3, "block_count": 2}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is None
-    )
-
-    msg = {"zone": {"get_configured": 1}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is None
-    )
-
-    msg = {"zone": {"error_code": 11008, "get_configured": {"block_id": 1, "block_count": 1}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is msg
-    )
-
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 1, "error_code": 11008}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is msg
-    )
-
-    def _req(_block, _key):  # type: ignore[no-untyped-def]
-        raise RuntimeError("fail")
-
-    dispatcher._paged_routes[route] = PagedRouteSpec(
-        merge_fn=lambda blocks, total: {"blocks": len(blocks)}, request_block=_req, timeout_s=1.0
-    )
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 2}}}
-    assert (
-        dispatcher._maybe_reassemble_paged(msg, ctx, PendingRequest(seq=next(seqs)), awaited=False)
-        is None
-    )
-
-    transfer_key = dispatcher._paged_transfer_key(route, 1, response_match)
-    assert transfer_key is not None
-    dispatcher._paged_transfers[transfer_key] = PagedTransfer(
-        key=transfer_key, total_count=1, created_at=0.0, last_update_at=0.0
-    )
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 2}}}
-    assert dispatcher._maybe_reassemble_paged(msg, ctx, response_match, awaited=False) is None
-
-    duplicate_key = PagedTransferKey(session_id=1, transfer_id=2, route=route)
-    dispatcher._paged_transfers[duplicate_key] = PagedTransfer(
-        key=duplicate_key,
-        total_count=1,
-        created_at=0.0,
-        last_update_at=0.0,
-        received_blocks={1: {}},
-    )
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 1}}}
-    duplicate_match = PendingRequest(seq=2, opaque=duplicate_key)
-    assert dispatcher._maybe_reassemble_paged(msg, ctx, duplicate_match, awaited=False) is None
-
-    def _req_ok(_block, _key):  # type: ignore[no-untyped-def]
-        return None
-
-    dispatcher._paged_routes[route] = PagedRouteSpec(
-        merge_fn=lambda blocks, total: {"blocks": len(blocks)}, request_block=_req_ok, timeout_s=1.0
-    )
-    requested_key = PagedTransferKey(session_id=1, transfer_id=3, route=route)
-    dispatcher._paged_transfers[requested_key] = PagedTransfer(
-        key=requested_key,
-        total_count=2,
-        created_at=0.0,
-        last_update_at=0.0,
-        requested_blocks={1},
-    )
-    msg = {"zone": {"get_configured": {"block_id": 1, "block_count": 2}}}
-    requested_match = PendingRequest(seq=3, opaque=requested_key)
-    assert dispatcher._maybe_reassemble_paged(msg, ctx, requested_match, awaited=False) is None
-
-
 def test_dispatch_zone_debug_and_error_emit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -277,40 +173,3 @@ def test_dispatch_paged_emits_errors_when_partial(monkeypatch: pytest.MonkeyPatc
 
     assert result.handled is True
     assert called["count"] == 1
-
-
-def test_maybe_reassemble_paged_skips_requested_block(monkeypatch: pytest.MonkeyPatch) -> None:
-    dispatcher = Dispatcher()
-    route = ("zone", "get_configured")
-
-    def _req(_block, _key):  # type: ignore[no-untyped-def]
-        return None
-
-    dispatcher.register_paged(
-        route, merge_fn=lambda blocks, total: {"blocks": len(blocks)}, request_block=_req
-    )
-
-    ctx = DispatchContext(
-        kind=MessageKind.DIRECTED,
-        seq=2,
-        session_id=1,
-        route=route,
-        classification="RESPONSE",
-        response_match=None,
-        raw_route=route,
-    )
-    response_match = PendingRequest(seq=2)
-    transfer_key = dispatcher._paged_transfer_key(route, 1, response_match)
-    assert transfer_key is not None
-
-    dispatcher._paged_transfers[transfer_key] = PagedTransfer(
-        key=transfer_key,
-        total_count=2,
-        created_at=0.0,
-        last_update_at=0.0,
-        requested_blocks={1},
-        received_blocks={},
-    )
-
-    msg = {"zone": {"get_configured": {"block_id": 2, "block_count": 2}}}
-    assert dispatcher._maybe_reassemble_paged(msg, ctx, response_match, awaited=False) is None

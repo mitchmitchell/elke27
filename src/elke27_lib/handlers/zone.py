@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
-from elke27_lib.dispatcher_loop import DispatchContext, PagedBlock
+from elke27_lib.dispatcher_loop import DispatchContext, PagedBlock, PagedBlockError
 from elke27_lib.events import (
     UNSET_AT,
     UNSET_CLASSIFICATION,
@@ -209,6 +209,9 @@ def make_zone_get_configured_handler(
     return handler_zone_get_configured
 
 
+_ZONE_LIST_KEYS = ("configured_zone_ids", "configured_zones", "zone_ids", "zones", "configured")
+
+
 def make_zone_configured_merge(
     _state: PanelState,
 ) -> Callable[[list[PagedBlock], int], Mapping[str, Any]]:
@@ -220,6 +223,8 @@ def make_zone_configured_merge(
         warnings: list[str] = []
         merged_ids: list[int] = []
         for block in blocks:
+            if not any(key in block.payload for key in _ZONE_LIST_KEYS):
+                raise PagedBlockError(f"block {block.block_id} has no zones list")
             ids = _extract_configured_zone_ids(block.payload, warnings)
             merged_ids.extend(ids)
         merged = _dedupe_sorted(merged_ids)
@@ -911,7 +916,7 @@ def _extract_configured_zone_ids(payload: Mapping[str, Any], warnings: list[str]
         or _coerce_intish(payload.get("block_count")) is not None
     )
 
-    for key in ("configured_zone_ids", "configured_zones", "zone_ids", "zones", "configured"):
+    for key in _ZONE_LIST_KEYS:
         if key in payload:
             candidates.append(payload.get(key))
 

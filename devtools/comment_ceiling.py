@@ -65,7 +65,7 @@ COMMENT_CEILING: dict[str, int] = {
     "test/test_dead_link_detection.py": 10,
     "test/test_discover_host.py": 6,
     "test/test_discovery.py": 2,
-    "test/test_dispatcher_extra.py": 7,
+    "test/test_dispatcher_extra.py": 4,
     "test/test_e27_area_get_status_live.py": 1,
     "test/test_e27_area_info_live.py": 1,
     "test/test_e27_configured_names_live.py": 1,

@@ -13,6 +13,7 @@ from elke27_lib.events import (
     TableCsmChanged,
 )
 from elke27_lib.handlers import barrier as barrier_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import BarrierState, PanelState
 from test.helpers.dispatch import make_ctx
 
@@ -160,8 +161,8 @@ def test_barrier_helpers() -> None:
     barrier_handler._apply_barrier_attribs(barrier, {"name": "   "})
     assert barrier.name is None
 
-    assert barrier_handler._extract_configured_ids({"barriers": [1, 2]}, ("barriers",)) == [1, 2]
-    assert barrier_handler._extract_configured_ids({"none": []}, ("barriers",)) == []
+    assert configured_ids({"barriers": [1, 2]}, "barrier") == [1, 2]
+    assert configured_ids({"none": []}, "barrier") is None
     assert barrier_handler._extract_int({"table_elements": 1}, "table_elements") == 1
     assert barrier_handler._extract_table_csm({"table_csm": 3}, domain="barrier") == 3
     assert barrier_handler._extract_table_csm({"table_csm": "3"}, domain="barrier") == 3

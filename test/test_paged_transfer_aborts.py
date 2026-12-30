@@ -20,9 +20,11 @@ from elke27_lib.dispatcher_loop import (
     DispatchContext,
     Dispatcher,
     PagedBlock,
+    PagedBlockError,
     PagedTransferKey,
     PendingRequest,
 )
+from elke27_lib.handlers.configured_lists import merge_configured_ids
 from elke27_lib.kernel_loop import E27Kernel
 from elke27_lib.linking_thread import E27Identity
 from elke27_lib.session_thread import Session, SessionConfig, SessionInfo, SessionState
@@ -52,14 +54,14 @@ class PagedRig:
         self.dispatcher.register_paged(
             PAGED,
             merge_fn=_merge,
-            request_block=self._request if request_block else None,
+            request_block=self.request if request_block else None,
         )
 
     def _handle(self, msg: Message, _ctx: DispatchContext) -> bool:
         self.handled.append(msg)
         return True
 
-    def _request(self, block_id: int, key: PagedTransferKey) -> None:
+    def request(self, block_id: int, key: PagedTransferKey) -> None:
         self.requested.append((block_id, key))
 
     def reply(self, body: Message, key: PagedTransferKey = KEY) -> None:
@@ -99,23 +101,38 @@ def test_reply_for_a_finished_transfer_is_dropped(caplog: pytest.LogCaptureFixtu
     ("body", "restarted"),
     [
         ({"zone": {"error_code": 7}}, True),
-        ({"zone": {"other": {"error_code": 7}}}, True),
+        ({"zone": {"error_code": 0, "get_configured": {"error_code": 7}}}, True),
         ({"error_code": 7}, True),
         ({"error_code": 11008}, False),
+        ({"zone": {"error_code": 0, "get_configured": {"error_code": 11008}}}, False),
+        ({"error_code": 7, "zone": {"other": {}}}, True),
+        (
+            {"zone": {"error_code": 11008, "get_configured": {"block_id": 1, "block_count": 1}}},
+            False,
+        ),
     ],
-    ids=["domain_root", "inner_payload", "message_root", "auth_message_root"],
+    ids=[
+        "domain_root",
+        "inner_payload",
+        "message_root",
+        "auth_message_root",
+        "auth_under_zero_domain_root",
+        "message_root_beside_domain",
+        "auth_domain_root_beside_block",
+    ],
 )
-def test_error_reply_off_the_paged_route_aborts_and_reaches_the_handler(
-    body: Message, restarted: bool
+def test_error_reply_off_the_paged_route_aborts_on_the_first_non_zero_code(
+    body: Message, restarted: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.DEBUG)
     rig = PagedRig()
-    seen: list[Message] = []
-    rig.dispatcher.register_domain("zone", lambda msg, _ctx: seen.append(msg) or True)
 
     rig.reply(body)
 
+    code = 11008 if not restarted else 7
     assert rig.requested == ([(1, replace(KEY, restart=1))] if restarted else [])
     assert rig.handled == []
+    assert any(f"reason=error_code={code}" in r.getMessage() for r in caplog.records)
 
 
 def test_reply_off_the_paged_route_without_an_error_aborts_unhandled() -> None:
@@ -154,6 +171,100 @@ def test_block_requests_that_keep_failing_give_up_with_one_warning(
         "Paged transfer gave up: route=zone.get_configured reason=request for block 1 failed"
         " restarts=2"
     ]
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({"block_id": 0, "block_count": 2, "zones": []}, "missing or invalid block_id"),
+        ({"block_id": 1, "block_count": 0, "zones": []}, "missing or invalid block_count"),
+        ({"block_id": 3, "block_count": 2, "zones": []}, "block_id 3 above block_count 2"),
+        (1, "reply has no payload"),
+        ({"block_id": 1, "block_count": 1, "error_code": "5"}, "invalid error_code"),
+    ],
+    ids=["block_id_zero", "block_count_zero", "block_id_above_count", "not_a_mapping", "str_code"],
+)
+def test_malformed_block_aborts_and_restarts(
+    payload: object, reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    rig = PagedRig()
+
+    rig.reply({"zone": {"get_configured": payload}})
+
+    assert rig.handled == []
+    assert rig.requested == [(1, replace(KEY, restart=1))]
+    assert any(reason in m for m in _messages(caplog, logging.INFO))
+
+
+@pytest.mark.parametrize(("code", "restarted"), [(5, True), (11008, False)])
+def test_error_block_aborts_and_reaches_the_handler(code: int, restarted: bool) -> None:
+    rig = PagedRig()
+
+    rig.reply({"zone": {"get_configured": {"block_id": 1, "block_count": 2, "error_code": code}}})
+
+    assert len(rig.handled) == 1
+    assert rig.requested == ([(1, replace(KEY, restart=1))] if restarted else [])
+
+
+@pytest.mark.parametrize(
+    "second",
+    [_block(1, 2, [3]), _block(2, 3, [3])],
+    ids=["duplicate", "block_count_mismatch"],
+)
+def test_inconsistent_second_block_aborts_and_restarts(second: Message) -> None:
+    rig = PagedRig()
+
+    rig.reply(_block(1, 2, [1, 2]))
+    rig.reply(second)
+
+    assert rig.handled == []
+    assert rig.requested == [(2, KEY), (1, replace(KEY, restart=1))]
+
+
+def test_out_of_order_blocks_request_only_the_missing_one_and_assemble() -> None:
+    rig = PagedRig()
+
+    rig.reply(_block(2, 2, [3]))
+    rig.reply(_block(1, 2, [1, 2]))
+
+    assert rig.requested == [(1, KEY)]
+    assert [m["zone"]["get_configured"]["zones"] for m in rig.handled] == [[1, 2, 3]]
+
+
+def test_block_without_its_id_list_aborts_and_restarts() -> None:
+    rig = PagedRig()
+    rig.dispatcher.register_paged(
+        PAGED,
+        merge_fn=lambda blocks, count: merge_configured_ids(blocks, count, "output"),
+        request_block=rig.request,
+    )
+
+    rig.reply({"zone": {"get_configured": {"block_id": 1, "block_count": 2, "outputs": [1]}}})
+    rig.reply({"zone": {"get_configured": {"block_id": 2, "block_count": 2, "error_code": 0}}})
+
+    assert rig.handled == []
+    assert rig.requested == [(2, KEY), (1, replace(KEY, restart=1))]
+
+
+def test_merge_configured_ids_accepts_empty_lists_and_every_key() -> None:
+    blocks = [
+        PagedBlock(block_id=1, payload={"lights": [3, 1]}),
+        PagedBlock(block_id=2, payload={"configured_light_ids": [2, 0, "x"]}),
+        PagedBlock(block_id=3, payload={"light_ids": []}),
+    ]
+
+    assert merge_configured_ids(blocks, 3, "light") == {"lights": [1, 2, 3], "block_count": 3}
+
+
+def test_merge_configured_ids_rejects_a_block_without_a_list() -> None:
+    blocks = [
+        PagedBlock(block_id=1, payload={"locks": [1]}),
+        PagedBlock(block_id=2, payload={"locks": None}),
+    ]
+
+    with pytest.raises(PagedBlockError, match="block 2 has no locks list"):
+        merge_configured_ids(blocks, 2, "lock")
 
 
 def test_failed_request_for_a_finished_transfer_is_ignored() -> None:

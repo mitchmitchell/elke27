@@ -28,11 +28,12 @@
     longer reach the handlers; the ``area``, ``zone``, ``output``, ``light``,
     ``barrier``, ``lock`` and ``tstat`` ``*_get_attribs`` calls load an empty inventory
     by applying the merged list, and only when the list is present.
-  - ``async_execute`` for ``output_get_configured``, ``light_get_configured``,
-    ``barrier_get_configured``, ``lock_get_configured`` and ``tstat_get_configured``
-    now leaves the list key out of its result when no block carried a list (it
-    returned an empty list), so a reply without a list no longer marks that
-    inventory complete.
+  - Every block of a paged configured list must carry its id list (an empty list is
+    fine). A block without one aborts the transfer, on the dispatcher path and in
+    ``async_execute``, which returns an error instead of a list that silently lacks
+    that block's ids. The output, light, barrier, lock and thermostat merges in the
+    client and the handlers now share one key set, so the handlers also accept
+    ``configured_light_ids``, ``configured_barrier_ids`` and ``configured_lock_ids``.
   - ``SimulatedPanel`` pages its configured lists (new keyword
     ``configured_page_size``, 16 by default), answers ``system.r_u_alive``, and has
     two new methods for tests: ``set_reply_filter`` and ``send``.
