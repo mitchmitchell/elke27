@@ -7,8 +7,9 @@
     ADR-0013 for all seven routes:
 
     - Only correlated blocks are reassembled. A paged reply that matches no open
-      request is dropped with a WARNING (DEBUG for ``async_execute`` replies) and
-      never reaches a handler.
+      request is dropped and never reaches a handler. It is logged at WARNING, or
+      at DEBUG when it answers a direct ``async_execute`` call. A late reply to a
+      transfer that has already completed or been aborted is dropped at DEBUG.
     - A paged request waiting to be resent after a transport failure keeps its
       correlation, so a late reply to the earlier attempt is accepted and the resend
       is cancelled (ADR-0111 note).
