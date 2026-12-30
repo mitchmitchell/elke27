@@ -28,8 +28,10 @@
     longer reach the handlers; the ``area``, ``zone``, ``output``, ``light``,
     ``barrier``, ``lock`` and ``tstat`` ``*_get_attribs`` calls load an empty inventory
     by applying the merged list, and only when the list is present.
-  - Every block of a paged configured list must carry its id list (an empty list is
-    fine). A block without one aborts the transfer, on the dispatcher path and in
+  - Every block of a paged configured list must carry its id list as a list (an empty
+    list is fine). A block whose list is missing, null or not a list (for example
+    ``""``, ``{}`` or ``5``) aborts the transfer, for zones, areas and the
+    other configured domains alike, on the dispatcher path and in
     ``async_execute``, which returns an error instead of a list that silently lacks
     that block's ids. The output, light, barrier, lock and thermostat merges in the
     client and the handlers now share one key set, so the handlers also accept
