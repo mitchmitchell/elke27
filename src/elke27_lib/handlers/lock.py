@@ -28,6 +28,7 @@ from elke27_lib.events import (
     LockTableInfoUpdated,
     TableCsmChanged,
 )
+from elke27_lib.handlers.configured_lists import configured_ids, merge_configured_ids
 from elke27_lib.states import LockState, PanelState, update_csm_snapshot
 
 EmitFn = Callable[[Event, DispatchContext], None]
@@ -184,17 +185,7 @@ def make_lock_get_configured_handler(state: PanelState, emit: EmitFn, now: NowFn
             )
             return True
 
-        ids = _extract_configured_ids(payload, ("locks", "lock_ids", "configured_locks"))
-        table_info = _as_mapping(state.table_info_by_domain.get("lock"))
-        if table_info is not None:
-            max_id = table_info.get("table_elements")
-            if isinstance(max_id, int) and max_id >= 1:
-                ids = [entity_id for entity_id in ids if entity_id <= max_id]
-
-        inv = state.inventory
-        inv.configured_locks = set(ids)
-        inv.configured_locks_complete = True
-        state.panel.last_message_at = now()
+        ids = list(reconcile_configured_locks(state, payload, now=now()))
 
         emit(
             LockConfiguredUpdated(
@@ -226,13 +217,7 @@ def make_lock_get_configured_handler(state: PanelState, emit: EmitFn, now: NowFn
 
 def make_lock_configured_merge(_state: PanelState):
     def _merge(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-        merged: set[int] = set()
-        for block in blocks:
-            for entity_id in _extract_configured_ids(
-                block.payload, ("locks", "lock_ids", "configured_locks")
-            ):
-                merged.add(entity_id)
-        return {"locks": sorted(merged), "block_count": block_count}
+        return merge_configured_ids(blocks, block_count, "lock")
 
     return _merge
 
@@ -438,17 +423,6 @@ def _apply_lock_attribs(lock: LockState, payload: Mapping[str, Any]) -> None:
         lock.fields[key] = value
 
 
-def _extract_configured_ids(payload: Mapping[str, Any], keys: tuple[str, ...]) -> list[int]:
-    for key in keys:
-        value = payload.get(key)
-        if isinstance(value, list):
-            ids = [
-                item for item in cast(list[object], value) if isinstance(item, int) and item >= 1
-            ]
-            return sorted(set(ids))
-    return []
-
-
 def _extract_int(payload: Mapping[str, Any], key: str) -> int | None:
     value = payload.get(key)
     return value if isinstance(value, int) else None
@@ -471,3 +445,22 @@ def _extract_table_csm(payload: Mapping[str, Any], *, domain: str) -> int | None
             return int(text)
     LOG.warning("%s.get_table_info table_csm has non-int value %r.", domain, value)
     return None
+
+
+def reconcile_configured_locks(
+    state: PanelState, payload: Mapping[str, Any], *, now: float
+) -> tuple[int, ...]:
+    """Apply a complete configured lock list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "lock")
+    if ids is None:
+        return ()
+    table_info = _as_mapping(state.table_info_by_domain.get("lock"))
+    if table_info is not None:
+        max_id = table_info.get("table_elements")
+        if isinstance(max_id, int) and max_id >= 1:
+            ids = [entity_id for entity_id in ids if entity_id <= max_id]
+    inv = state.inventory
+    inv.configured_locks = set(ids)
+    inv.configured_locks_complete = True
+    state.panel.last_message_at = now
+    return tuple(sorted(ids))

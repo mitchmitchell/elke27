@@ -282,11 +282,11 @@ def test_zone_helpers() -> None:
     state = PanelState()
     warnings: list[str] = []
     payload = {"configured": [1, 2], "block_id": 1, "block_count": 1}
-    outcome = zone_handler._reconcile_configured_zones(state, payload, now=9.0)
+    outcome = zone_handler.reconcile_configured_zones(state, payload, now=9.0)
     assert outcome.configured_ids == (1, 2)
 
     state.table_info_by_domain["zone"] = {"table_elements": 1}
-    outcome = zone_handler._reconcile_configured_zones(state, payload, now=9.0)
+    outcome = zone_handler.reconcile_configured_zones(state, payload, now=9.0)
     assert outcome.configured_ids == (1,)
 
     warnings.clear()

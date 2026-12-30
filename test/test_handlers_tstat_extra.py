@@ -13,6 +13,7 @@ from elke27_lib.events import (
     TstatTableInfoUpdated,
 )
 from elke27_lib.handlers import tstat as tstat_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import PanelState, TstatState
 from test.helpers.dispatch import make_ctx
 
@@ -206,8 +207,8 @@ def test_tstat_helpers() -> None:
     tstat_handler._maybe_set(tstat, "mode", None, changed)
     assert changed == set()
 
-    assert tstat_handler._extract_configured_tstat_ids({"tstats": [1, 2, 2]}) == [1, 2]
-    assert tstat_handler._extract_configured_tstat_ids({"none": []}) == []
+    assert configured_ids({"tstats": [1, 2, 2]}, "tstat") == [1, 2]
+    assert configured_ids({"none": []}, "tstat") is None
     assert tstat_handler._extract_table_csm({"table_csm": "3"}, domain="tstat") == 3
     assert tstat_handler._extract_table_csm({"table_csm": True}, domain="tstat") is None
     assert tstat_handler._extract_table_csm({"table_csm": 3.0}, domain="tstat") == 3

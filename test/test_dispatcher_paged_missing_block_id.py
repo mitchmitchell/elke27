@@ -30,4 +30,4 @@ def test_paged_missing_block_id_warns_and_skips(caplog: LogCaptureFixture) -> No
 
     assert result.handled is True
     assert handled == []
-    assert any("missing/invalid block_id" in record.getMessage() for record in caplog.records)
+    assert any("missing or invalid block_id" in record.getMessage() for record in caplog.records)

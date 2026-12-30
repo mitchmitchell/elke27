@@ -13,6 +13,7 @@ from elke27_lib.events import (
     TableCsmChanged,
 )
 from elke27_lib.handlers import light as light_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import LightState, PanelState
 from test.helpers.dispatch import make_ctx
 
@@ -168,8 +169,8 @@ def test_light_helpers() -> None:
     light_handler._apply_light_attribs(light, {"name": "   "})
     assert light.name is None
 
-    assert light_handler._extract_configured_ids({"lights": [1, 2, 2, 0]}, ("lights",)) == [1, 2]
-    assert light_handler._extract_configured_ids({"none": []}, ("lights",)) == []
+    assert configured_ids({"lights": [1, 2, 2, 0]}, "light") == [1, 2]
+    assert configured_ids({"none": []}, "light") is None
     assert light_handler._extract_int({"table_elements": 1}, "table_elements") == 1
     assert light_handler._extract_int({"table_elements": "x"}, "table_elements") is None
     assert light_handler._extract_table_csm({"table_csm": 4}, domain="light") == 4

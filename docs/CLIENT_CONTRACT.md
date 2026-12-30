@@ -303,7 +303,7 @@ such as the Home Assistant integration. It carries the same compatibility promis
 as the rest of the public API. It needs no extra dependency and does not import
 `pytest`.
 
-- `SimulatedPanel(*, areas=..., zones=..., serial=None)` is an in-process panel. `areas` maps area
+- `SimulatedPanel(*, areas=..., zones=..., serial=None, configured_page_size=16)` is an in-process panel. `areas` maps area
   ids to `SimulatedArea(name, arm_state="DISARMED", ready=True, alarm_zone="")`;
   `zones` maps zone ids to `SimulatedZone(name, area_id=1,
   definition="BURG PERIM INST", open=False, bypassed=False)`. Every other domain is
@@ -324,6 +324,15 @@ as the rest of the public API. It needs no extra dependency and does not import
   one `seq=0` status report to every connected client.
 - `panel.drop_link()` drops every connected client's link, as a lost TCP
   connection would. Each client is told before the call returns.
+- `get_configured` lists are paged, `configured_page_size` ids per block (at least 1),
+  with `block_id` and `block_count` as a real panel sends them. The panel also
+  answers `system.r_u_alive`.
+- `panel.set_reply_filter(reply_filter)` passes every reply through
+  `reply_filter(request, reply)`, which returns the messages to send now: the reply,
+  a changed copy, several messages, or none to hold or drop it. `None` removes the
+  filter. Status reports are not filtered.
+- `panel.send(message)` sends a message unchanged to every connected client, for
+  example a reply a filter held back.
 - `await panel.settled()` returns once every queued reply and status report has
   been dispatched. It waits on an event, never on a sleep.
 - The panel opens no sockets and starts no threads. All state belongs to the

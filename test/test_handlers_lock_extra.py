@@ -13,6 +13,7 @@ from elke27_lib.events import (
     TableCsmChanged,
 )
 from elke27_lib.handlers import lock as lock_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import LockState, PanelState
 from test.helpers.dispatch import make_ctx
 
@@ -157,8 +158,8 @@ def test_lock_helpers() -> None:
     lock_handler._apply_lock_attribs(lock, {"name": "   "})
     assert lock.name is None
 
-    assert lock_handler._extract_configured_ids({"locks": [1, 2]}, ("locks",)) == [1, 2]
-    assert lock_handler._extract_configured_ids({"none": []}, ("locks",)) == []
+    assert configured_ids({"locks": [1, 2]}, "lock") == [1, 2]
+    assert configured_ids({"none": []}, "lock") is None
     assert lock_handler._extract_int({"table_elements": 1}, "table_elements") == 1
     assert lock_handler._extract_table_csm({"table_csm": 3}, domain="lock") == 3
     assert lock_handler._extract_table_csm({"table_csm": "3"}, domain="lock") == 3

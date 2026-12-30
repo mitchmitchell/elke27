@@ -1676,8 +1676,9 @@ class E27Kernel:
                             if not isinstance(msg, dict):
                                 msg = dict(msg)
                             msg["session_id"] = auth_sid
+        awaited = False
         if isinstance(seq_val, int) and seq_val > 0:
-            self._pending_responses.resolve(seq_val, msg)
+            awaited = self._pending_responses.resolve(seq_val, msg)
             self._clear_pending_transport_retry_for_seq_threadsafe(seq_val)
 
         sid = msg.get("session_id")
@@ -1697,8 +1698,7 @@ class E27Kernel:
             self._complete_raw_reply(msg)
             return
 
-        # Dispatcher handles routing + correlation + dispatch-error envelopes.
-        result = self.dispatcher.dispatch(msg)
+        result = self.dispatcher.dispatch(msg, awaited=awaited)
         if (
             isinstance(seq_val, int)
             and seq_val > 0
@@ -1922,9 +1922,7 @@ class E27Kernel:
             else self._request_queue_normal.popleft()
         )
         if self._is_past_deadline(item):
-            self._fail_queued_command(
-                item, E27Timeout(f"Command deadline expired for seq={item.seq}")
-            )
+            self._expire_queued_command(item)
             self._kick_scheduler()
             return
         self._request_state = _RequestState.IN_FLIGHT
@@ -2212,11 +2210,6 @@ class E27Kernel:
             self._signal_sent_event(seq)
 
     def _schedule_transport_requeue(self, item: _QueuedRequest) -> None:
-        if self._is_past_deadline(item):
-            self._fail_queued_command(
-                item, E27Timeout(f"Command deadline expired for seq={item.seq}")
-            )
-            return
         self._cancel_transport_retry_timer_for_seq(item.seq)
         if _queued_request_is_disarm(item):
             if item.priority is not OutboundPriority.HIGH:
@@ -2240,9 +2233,7 @@ class E27Kernel:
             self._transport_retry_timer_by_seq.pop(item.seq, None)
             self._transport_retry_item_by_seq.pop(item.seq, None)
             if self._is_past_deadline(item):
-                self._fail_queued_command(
-                    item, E27Timeout(f"Command deadline expired for seq={item.seq}")
-                )
+                self._expire_queued_command(item)
                 return
             self._enqueue_request(item)
 
@@ -2280,7 +2271,8 @@ class E27Kernel:
                         self._request_max_retries,
                         exc,
                     )
-            self.dispatcher.drop_pending(item.seq)
+            if not self._keeps_paged_correlation(item):
+                self.dispatcher.drop_pending(item.seq)
             retry_item = replace(item, attempt=item.attempt + 1)
             if was_active and _queued_request_is_disarm(retry_item):
                 self._cancel_transport_retry_timer_for_seq(retry_item.seq)
@@ -2314,6 +2306,22 @@ class E27Kernel:
                 )
         if was_active:
             self._complete_active(reason="transport_failed")
+        self._fail_paged_request(item)
+
+    def _keeps_paged_correlation(self, item: _QueuedRequest) -> bool:
+        return (
+            item.pending
+            and item.expected_route is not None
+            and self.dispatcher.is_paged(item.expected_route)
+        )
+
+    def _fail_paged_request(self, item: _QueuedRequest) -> None:
+        if item.pending and isinstance(item.opaque, PagedTransferKey):
+            self.dispatcher.fail_paged_request(item.opaque)
+
+    def _expire_queued_command(self, item: _QueuedRequest) -> None:
+        self._fail_queued_command(item, E27Timeout(f"Command deadline expired for seq={item.seq}"))
+        self._fail_paged_request(item)
 
     def _on_reply_timeout(self, seq: int) -> None:
         if self._request_state is not _RequestState.IN_FLIGHT:
