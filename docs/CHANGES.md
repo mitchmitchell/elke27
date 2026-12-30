@@ -1,4 +1,4 @@
-  Paged Inventory Completeness (unreleased)
+  Paged Inventory Completeness (0.8.1, 2026-12-30)
 
   - Paged ``get_configured`` (#236, Elk-E27 #172): a paged list for areas, zones,
     outputs, lights, barriers, locks or thermostats could be delivered as complete
