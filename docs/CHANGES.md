@@ -8,8 +8,10 @@
 
     - Only correlated blocks are reassembled. A paged reply that matches no open
       request is dropped and never reaches a handler. It is logged at WARNING, or
-      at DEBUG when it answers a direct ``async_execute`` call. A late reply to a
-      transfer that has already completed or been aborted is dropped at DEBUG.
+      at DEBUG when it answers a direct ``async_execute`` call. A late reply that
+      still matches a pending request for a transfer that has already completed or
+      been aborted is dropped at DEBUG; one whose request is already gone is logged
+      as an unmatched reply at WARNING.
     - A paged request waiting to be resent after a transport failure keeps its
       correlation, so a late reply to the earlier attempt is accepted and the resend
       is cancelled (ADR-0111 note).
