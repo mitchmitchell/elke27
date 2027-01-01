@@ -444,11 +444,23 @@ def make_tstat_get_table_info_handler(state: PanelState, emit: EmitFn, now: NowF
 def _apply_tstat_status_fields(
     tstat: TstatState, payload: Mapping[str, Any], changed: set[str]
 ) -> None:
-    _maybe_set(tstat, "temperature", payload.get("temperature"), changed)
+    temp = payload.get("temperature")
+    if temp is not None and (isinstance(temp, bool) or not isinstance(temp, (int, float))):
+        LOG.warning("Ignoring non-numeric thermostat temperature: %r", temp)
+        temp = None
+    _maybe_set(tstat, "temperature", temp, changed)
     _maybe_set(tstat, "cool_setpoint", payload.get("cool_setpoint"), changed)
     _maybe_set(tstat, "heat_setpoint", payload.get("heat_setpoint"), changed)
-    _maybe_set(tstat, "mode", payload.get("mode"), changed)
-    _maybe_set(tstat, "fan_mode", payload.get("fan_mode"), changed)
+    mode = payload.get("mode")
+    if mode is not None and not isinstance(mode, str):
+        LOG.warning("Ignoring non-string thermostat mode: %r", mode)
+        mode = None
+    _maybe_set(tstat, "mode", mode, changed)
+    fan_mode = payload.get("fan_mode")
+    if fan_mode is not None and not isinstance(fan_mode, str):
+        LOG.warning("Ignoring non-string thermostat fan_mode: %r", fan_mode)
+        fan_mode = None
+    _maybe_set(tstat, "fan_mode", fan_mode, changed)
     _maybe_set(tstat, "humidity", payload.get("humidity"), changed)
     _maybe_set(tstat, "rssi", payload.get("rssi"), changed)
 
