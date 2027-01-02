@@ -470,7 +470,7 @@ class Dispatcher:
 
         spec = self._paged_routes[route]
         total_count = block_count
-        missing = next(
+        next_block = next(
             (
                 bid
                 for bid in range(1, total_count + 1)
@@ -478,11 +478,11 @@ class Dispatcher:
             ),
             None,
         )
-        if spec.request_block is not None and missing is not None:
-            if not self._request_block(spec.request_block, missing, transfer_key):
-                self._abort_paged(transfer_key, f"request for block {missing} failed")
+        if spec.request_block is not None and next_block is not None:
+            if not self._request_block(spec.request_block, next_block, transfer_key):
+                self._abort_paged(transfer_key, f"request for block {next_block} failed")
                 return None
-            transfer.requested_blocks.add(missing)
+            transfer.requested_blocks.add(next_block)
 
         if len(transfer.received_blocks) < total_count:
             return None

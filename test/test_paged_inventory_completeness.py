@@ -628,3 +628,100 @@ async def test_t14_a_new_refresh_gets_a_fresh_restart_budget(
 def test_simulated_panel_rejects_a_page_size_below_one() -> None:
     with pytest.raises(ValueError, match="configured_page_size must be at least 1"):
         SimulatedPanel(areas={}, zones={}, configured_page_size=0)
+
+
+USER_CONFIGURED = ("user", "get_configured")
+KEYPAD_CONFIGURED = ("keypad", "get_configured")
+
+
+def _two_pages(route: tuple[str, str], key: str) -> Edit:
+    def edit(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        ids = list(range(1, 17)) if block_id == 1 else list(range(17, 21))
+        return [_with(reply, route, **{key: ids}, block_id=block_id, block_count=2)]
+
+    return edit
+
+
+async def _stamped(panel: SimulatedPanel, client: Elke27Client) -> Any:
+    panel.set_zone(1, open=True)
+    await panel.settled()
+    inventory = client.get_snapshot().inventory
+    assert inventory is not None
+    return inventory
+
+
+async def test_user_list_across_two_blocks_is_stamped_in_the_inventory() -> None:
+    panel = _panel()
+    script = PagedScript(_two_pages(USER_CONFIGURED, "users"), route=USER_CONFIGURED)
+    client = await _connect(panel, script, [])
+
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    inventory = await _stamped(panel, client)
+    assert inventory.users == frozenset(range(1, 21))
+    assert inventory.keypads is None
+    assert script.blocks == [1, 2]
+    await client.async_disconnect()
+
+
+async def test_stray_last_user_block_does_not_complete_the_list(
+    gate: Callable[[str], LogGate], caplog: pytest.LogCaptureFixture
+) -> None:
+    gave_up = gate("Paged transfer gave up: route=user.get_configured")
+    first_page = _two_pages(USER_CONFIGURED, "users")
+
+    def stray_block_2(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        page = first_page(block_id, occurrence, reply)
+        return [{**page[0], "seq": 0}] if block_id == 2 else page
+
+    panel = _panel()
+    script = PagedScript(stray_block_2, route=USER_CONFIGURED)
+    client = await _connect(panel, script, [], ClientConfig(request_timeout_s=0.05))
+    await asyncio.wait_for(gave_up.seen.wait(), 4 * READY_TIMEOUT_S)
+
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    inventory = await _stamped(panel, client)
+    assert inventory.users is None
+    assert script.transfers() == 3
+    assert len(_warnings(caplog, "Paged transfer gave up: route=user.get_configured")) == 1
+    assert _warnings(caplog, f"{NO_OPEN_REQUEST}: route=user.get_configured") != []
+    await client.async_disconnect()
+
+
+@pytest.mark.parametrize("list_present", [True, False])
+async def test_keypad_get_attribs_applies_the_merged_list_only_when_present(
+    list_present: bool,
+) -> None:
+    panel = _panel()
+    client = await _connect(panel, PagedScript(), [], ClientConfig(request_timeout_s=0.2))
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    pages = _two_pages(KEYPAD_CONFIGURED, "keypads")
+
+    def edit(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        page = pages(block_id, occurrence, reply)
+        payload = _payload(page[0], KEYPAD_CONFIGURED)
+        kept = {k: v for k, v in payload.items() if list_present or k != "keypads"}
+        return [{**page[0], KEYPAD_CONFIGURED[0]: {KEYPAD_CONFIGURED[1]: kept}}]
+
+    panel.set_reply_filter(PagedScript(edit, route=KEYPAD_CONFIGURED))
+    result = await client.async_execute("keypad_get_attribs", keypad_id=1)
+
+    assert result.ok is False
+    assert ("has no keypads list" in str(result.error)) is not list_present
+    inventory = await _stamped(panel, client)
+    assert inventory.keypads == (frozenset(range(1, 21)) if list_present else None)
+    await client.async_disconnect()
+
+
+async def test_keypad_list_requested_through_the_dispatcher_reads_both_blocks() -> None:
+    panel = _panel()
+    client = await _connect(panel, PagedScript(), [])
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    script = PagedScript(_two_pages(KEYPAD_CONFIGURED, "keypads"), route=KEYPAD_CONFIGURED)
+    panel.set_reply_filter(script)
+
+    assert client.request(KEYPAD_CONFIGURED, block_id=1).ok is True
+    inventory = await _stamped(panel, client)
+
+    assert inventory.keypads == frozenset(range(1, 21))
+    assert script.blocks == [1, 2]
+    await client.async_disconnect()

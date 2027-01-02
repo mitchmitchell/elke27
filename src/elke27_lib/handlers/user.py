@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
-from elke27_lib.dispatcher_loop import DispatchContext
+from elke27_lib.dispatcher_loop import DispatchContext, PagedBlock
 from elke27_lib.events import (
     UNSET_AT,
     UNSET_CLASSIFICATION,
@@ -21,6 +21,7 @@ from elke27_lib.events import (
     Event,
     UserConfiguredInventoryReady,
 )
+from elke27_lib.handlers.configured_lists import configured_ids, merge_configured_ids
 from elke27_lib.states import PanelState, UserState
 
 EmitFn = Callable[[Event, DispatchContext], None]
@@ -87,35 +88,42 @@ def make_user_get_configured_handler(state: PanelState, emit: EmitFn, now: NowFn
             )
             return True
 
-        users = _extract_configured_ids(payload)
-        if users:
-            state.inventory.configured_users.update(users)
-
-        block_id = payload.get("block_id")
-        block_count = payload.get("block_count")
-        if (
-            isinstance(block_id, int)
-            and isinstance(block_count, int)
-            and block_count >= 1
-            and block_id >= block_count
-        ):
-            state.inventory.configured_users_complete = True
-            emit(
-                UserConfiguredInventoryReady(
-                    kind=UserConfiguredInventoryReady.KIND,
-                    at=UNSET_AT,
-                    seq=UNSET_SEQ,
-                    classification=UNSET_CLASSIFICATION,
-                    route=UNSET_ROUTE,
-                    session_id=UNSET_SESSION_ID,
-                ),
-                ctx,
-            )
-
-        state.panel.last_message_at = now()
+        reconcile_configured_users(state, payload, now=now())
+        emit(
+            UserConfiguredInventoryReady(
+                kind=UserConfiguredInventoryReady.KIND,
+                at=UNSET_AT,
+                seq=UNSET_SEQ,
+                classification=UNSET_CLASSIFICATION,
+                route=UNSET_ROUTE,
+                session_id=UNSET_SESSION_ID,
+            ),
+            ctx,
+        )
         return True
 
     return handler_user_get_configured
+
+
+def reconcile_configured_users(
+    state: PanelState, payload: Mapping[str, Any], *, now: float
+) -> tuple[int, ...]:
+    """Apply a complete configured user list; a payload without one changes nothing."""
+    ids = configured_ids(payload, "user")
+    if ids is None:
+        return ()
+    inv = state.inventory
+    inv.configured_users = set(ids)
+    inv.configured_users_complete = True
+    state.panel.last_message_at = now
+    return tuple(ids)
+
+
+def make_user_configured_merge(_state: PanelState):
+    def _merge(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
+        return merge_configured_ids(blocks, block_count, "user")
+
+    return _merge
 
 
 def make_user_get_attribs_handler(state: PanelState, emit: EmitFn, now: NowFn):
@@ -181,19 +189,6 @@ def make_user_get_attribs_handler(state: PanelState, emit: EmitFn, now: NowFn):
         return True
 
     return handler_user_get_attribs
-
-
-def _extract_configured_ids(payload: Mapping[str, Any]) -> set[int]:
-    for key in ("users", "user_ids", "configured_users", "configured_user_ids"):
-        value = payload.get(key)
-        if isinstance(value, list):
-            ids: set[int] = set()
-            items = cast(list[object], value)
-            for item in items:
-                if isinstance(item, int) and item >= 1:
-                    ids.add(item)
-            return ids
-    return set()
 
 
 def _normalize_name(value: Any) -> str | None:

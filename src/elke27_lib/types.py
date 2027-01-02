@@ -353,7 +353,8 @@ class PanelInventory:
 
     ``areas``, ``zones`` and ``outputs`` are always present: a snapshot carries a
     ``PanelInventory`` only once those three lists are complete. ``lights``,
-    ``barriers``, ``locks`` and ``thermostats`` are ``None`` while that domain's
+    ``barriers``, ``locks``, ``thermostats``, ``users`` and ``keypads`` are
+    ``None`` while that domain's
     configured list has not completed in this session (the panel may not
     answer for it), and are never an empty guess. An id absent from a set that is
     not ``None`` is not configured on the panel, even when the matching
@@ -367,6 +368,8 @@ class PanelInventory:
     barriers: frozenset[int] | None = None
     locks: frozenset[int] | None = None
     thermostats: frozenset[int] | None = None
+    users: frozenset[int] | None = None
+    keypads: frozenset[int] | None = None
 
 
 @dataclass(frozen=True, slots=True)

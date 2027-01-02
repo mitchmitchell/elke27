@@ -1,4 +1,4 @@
-  Paged Block Count Cap (unreleased)
+  Paged Block Count Cap, User and Keypad Inventory (unreleased)
 
   - Paged ``get_configured`` in the dispatcher (#239): a block whose
     ``block_count`` is above ``MAX_PAGED_BLOCK_COUNT`` (256, the cap
@@ -8,6 +8,20 @@
     ``block_count`` of 256 still assembles. ``MAX_PAGED_BLOCK_COUNT`` now lives in
     ``elke27_lib.dispatcher_loop`` and is still importable from
     ``elke27_lib.client``.
+  - User and keypad ``get_configured`` (#50): both routes now use the shared
+    paged reassembly, like the seven other configured lists. The dispatcher
+    requests every block, and a partial, stray or malformed transfer never marks
+    the list complete; before, the handlers counted blocks themselves, so a late
+    last block could complete a partial list. A block without its ``users`` or
+    ``keypads`` list (missing, null or not a list) aborts the transfer, and in
+    ``async_execute`` it returns an error instead of an empty list. The
+    ``user_get_attribs`` and ``keypad_get_attribs`` calls load an empty inventory
+    through the same path as the other domains.
+  - ``PanelInventory`` gains ``users`` and ``keypads``. Like ``lights``, each is
+    ``None`` until that list completes in the session, then fixed for the session.
+    User lists are read during the connect bootstrap; keypad lists are read by
+    ``keypad_get_attribs``.
+  - ``SimulatedPanel`` answers ``keypad.get_configured`` (no keypads).
 
   Paged Inventory Completeness (0.8.1, 2026-12-30)
 

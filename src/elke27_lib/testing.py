@@ -44,6 +44,7 @@ _CONFIGURED_KEYS: Mapping[str, str] = {
     "lock": "locks",
     "tstat": "tstats",
     "user": "users",
+    "keypad": "keypads",
 }
 _CSM_FIELDS = (
     "network_csm",
