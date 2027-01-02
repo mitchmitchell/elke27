@@ -68,7 +68,7 @@ from .area_delay import delay_state_from_area_status
 from .arm_panel import arm_mode_from_panel_string as _arm_mode_from_panel_string
 from .command_kinds import is_read_only_route
 from .const import E27ErrorCode as PanelErrorCode
-from .dispatcher_loop import PagedBlock, RouteKey
+from .dispatcher_loop import MAX_PAGED_BLOCK_COUNT, PagedBlock, RouteKey
 from .errors import (
     AuthorizationRequired,
     ConnectionLost,
@@ -256,9 +256,6 @@ from .util import is_ascii_digit_string, parse_pin_digits
 
 T = TypeVar("T")
 _LoopHopT = TypeVar("_LoopHopT", bound="Result[Any]")
-
-# Upper bound on a paged reply's block_count; a larger value is a protocol error.
-MAX_PAGED_BLOCK_COUNT = 256
 
 
 @dataclass(frozen=True, slots=True)

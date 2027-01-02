@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from elke27_lib.client import Elke27Client
+from elke27_lib.client import MAX_PAGED_BLOCK_COUNT, Elke27Client
 from elke27_lib.dispatcher_loop import (
     DispatchContext,
     Dispatcher,
@@ -187,8 +187,24 @@ def test_block_requests_that_keep_failing_give_up_with_one_warning(
         ({"block_id": 3, "block_count": 2, "zones": []}, "block_id 3 above block_count 2"),
         (1, "reply has no payload"),
         ({"block_id": 1, "block_count": 1, "error_code": "5"}, "invalid error_code"),
+        (
+            {"block_id": 1, "block_count": 257, "zones": []},
+            "block_count 257 exceeds the limit of 256",
+        ),
+        (
+            {"block_id": 1, "block_count": 10**6, "zones": []},
+            "block_count 1000000 exceeds the limit of 256",
+        ),
     ],
-    ids=["block_id_zero", "block_count_zero", "block_id_above_count", "not_a_mapping", "str_code"],
+    ids=[
+        "block_id_zero",
+        "block_count_zero",
+        "block_id_above_count",
+        "not_a_mapping",
+        "str_code",
+        "block_count_one_above_cap",
+        "block_count_huge",
+    ],
 )
 def test_malformed_block_aborts_and_restarts(
     payload: object, reason: str, caplog: pytest.LogCaptureFixture
@@ -226,6 +242,36 @@ def test_inconsistent_second_block_aborts_and_restarts(second: Message) -> None:
 
     assert rig.handled == []
     assert rig.requested == [(2, KEY), (1, replace(KEY, restart=1))]
+
+
+def test_block_count_at_the_cap_assembles_every_block() -> None:
+    rig = PagedRig()
+
+    for block_id in range(1, MAX_PAGED_BLOCK_COUNT + 1):
+        rig.reply(_block(block_id, MAX_PAGED_BLOCK_COUNT, [block_id]))
+
+    assert MAX_PAGED_BLOCK_COUNT == 256
+    assert rig.requested == [(block_id, KEY) for block_id in range(2, 257)]
+    assert [m["zone"]["get_configured"] for m in rig.handled] == [
+        {"zones": list(range(1, 257)), "block_count": 256}
+    ]
+
+
+def test_block_count_above_the_cap_gives_up_after_its_restarts(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rig = PagedRig()
+
+    rig.reply(_block(1, 257, [1]))
+    rig.reply(_block(1, 257, [1]), key=replace(KEY, restart=1))
+    rig.reply(_block(1, 257, [1]), key=replace(KEY, restart=2))
+
+    assert rig.handled == []
+    assert rig.requested == [(1, replace(KEY, restart=1)), (1, replace(KEY, restart=2))]
+    assert [m for m in _messages(caplog, logging.WARNING) if "gave up" in m] == [
+        "Paged transfer gave up: route=zone.get_configured"
+        " reason=block_count 257 exceeds the limit of 256 restarts=2"
+    ]
 
 
 def test_out_of_order_blocks_request_only_the_missing_one_and_assemble() -> None:
