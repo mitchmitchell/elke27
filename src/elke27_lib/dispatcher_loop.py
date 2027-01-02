@@ -166,6 +166,7 @@ ERR_UNEXPECTED_VALUE_TYPE = "unexpected_value_type"
 ERR_INVALID_SEQ = "invalid_seq"
 
 PAGED_MAX_RESTARTS = 2
+MAX_PAGED_BLOCK_COUNT = 256
 PAGED_AUTH_ERROR_CODE = 11008
 _FINISHED_PAGED_LIMIT = 64
 
@@ -432,6 +433,12 @@ class Dispatcher:
         if block_count is None:
             self._abort_paged(transfer_key, "missing or invalid block_count")
             return None
+        if block_count > MAX_PAGED_BLOCK_COUNT:
+            self._abort_paged(
+                transfer_key,
+                f"block_count {block_count} exceeds the limit of {MAX_PAGED_BLOCK_COUNT}",
+            )
+            return None
         if block_id > block_count:
             self._abort_paged(transfer_key, f"block_id {block_id} above block_count {block_count}")
             return None
@@ -463,16 +470,19 @@ class Dispatcher:
 
         spec = self._paged_routes[route]
         total_count = block_count
-        missing = [
-            bid
-            for bid in range(1, total_count + 1)
-            if bid not in transfer.received_blocks and bid not in transfer.requested_blocks
-        ]
-        if spec.request_block is not None and missing:
-            if not self._request_block(spec.request_block, missing[0], transfer_key):
-                self._abort_paged(transfer_key, f"request for block {missing[0]} failed")
+        missing = next(
+            (
+                bid
+                for bid in range(1, total_count + 1)
+                if bid not in transfer.received_blocks and bid not in transfer.requested_blocks
+            ),
+            None,
+        )
+        if spec.request_block is not None and missing is not None:
+            if not self._request_block(spec.request_block, missing, transfer_key):
+                self._abort_paged(transfer_key, f"request for block {missing} failed")
                 return None
-            transfer.requested_blocks.add(missing[0])
+            transfer.requested_blocks.add(missing)
 
         if len(transfer.received_blocks) < total_count:
             return None

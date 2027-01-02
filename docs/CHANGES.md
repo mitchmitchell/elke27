@@ -1,3 +1,14 @@
+  Paged Block Count Cap (unreleased)
+
+  - Paged ``get_configured`` in the dispatcher (#239): a block whose
+    ``block_count`` is above ``MAX_PAGED_BLOCK_COUNT`` (256, the cap
+    ``async_execute`` paging already applies) is now a malformed block. It aborts
+    the transfer, which restarts from block 1 within the usual budget, instead of
+    making the dispatcher track and scan a block range of any size. A
+    ``block_count`` of 256 still assembles. ``MAX_PAGED_BLOCK_COUNT`` now lives in
+    ``elke27_lib.dispatcher_loop`` and is still importable from
+    ``elke27_lib.client``.
+
   Paged Inventory Completeness (0.8.1, 2026-12-30)
 
   - Paged ``get_configured`` (#236, Elk-E27 #172): a paged list for areas, zones,

@@ -20,7 +20,7 @@ COMMENT_CEILING: dict[str, int] = {
     ".github/workflows/publish.yml": 6,
     "devtools/lint.py": 2,
     "pyproject.toml": 51,
-    "src/elke27_lib/client.py": 73,
+    "src/elke27_lib/client.py": 72,
     "src/elke27_lib/discovery.py": 8,
     "src/elke27_lib/discovery_socket_thread.py": 1,
     "src/elke27_lib/dispatcher_loop.py": 28,
