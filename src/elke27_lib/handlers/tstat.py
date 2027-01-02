@@ -441,27 +441,32 @@ def make_tstat_get_table_info_handler(state: PanelState, emit: EmitFn, now: NowF
     return handler_tstat_get_table_info
 
 
+_STATUS_FIELD_TYPES: dict[str, type] = {
+    "temperature": int,
+    "cool_setpoint": int,
+    "heat_setpoint": int,
+    "mode": str,
+    "fan_mode": str,
+    "humidity": int,
+}
+
+
+def _typed_status_value(payload: Mapping[str, Any], key: str) -> Any:
+    value = payload.get(key)
+    expected = _STATUS_FIELD_TYPES[key]
+    if value is None:
+        return None
+    if (expected is int and isinstance(value, bool)) or not isinstance(value, expected):
+        LOG.warning("Ignoring invalid thermostat %s (expected %s): %r", key, expected.__name__, value)
+        return None
+    return value
+
+
 def _apply_tstat_status_fields(
     tstat: TstatState, payload: Mapping[str, Any], changed: set[str]
 ) -> None:
-    temp = payload.get("temperature")
-    if temp is not None and (isinstance(temp, bool) or not isinstance(temp, (int, float))):
-        LOG.warning("Ignoring non-numeric thermostat temperature: %r", temp)
-        temp = None
-    _maybe_set(tstat, "temperature", temp, changed)
-    _maybe_set(tstat, "cool_setpoint", payload.get("cool_setpoint"), changed)
-    _maybe_set(tstat, "heat_setpoint", payload.get("heat_setpoint"), changed)
-    mode = payload.get("mode")
-    if mode is not None and not isinstance(mode, str):
-        LOG.warning("Ignoring non-string thermostat mode: %r", mode)
-        mode = None
-    _maybe_set(tstat, "mode", mode, changed)
-    fan_mode = payload.get("fan_mode")
-    if fan_mode is not None and not isinstance(fan_mode, str):
-        LOG.warning("Ignoring non-string thermostat fan_mode: %r", fan_mode)
-        fan_mode = None
-    _maybe_set(tstat, "fan_mode", fan_mode, changed)
-    _maybe_set(tstat, "humidity", payload.get("humidity"), changed)
+    for key in _STATUS_FIELD_TYPES:
+        _maybe_set(tstat, key, _typed_status_value(payload, key), changed)
     _maybe_set(tstat, "rssi", payload.get("rssi"), changed)
 
     battery = payload.get("battery level")

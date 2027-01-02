@@ -213,3 +213,44 @@ def test_tstat_helpers() -> None:
     assert tstat_handler._extract_table_csm({"table_csm": True}, domain="tstat") is None
     assert tstat_handler._extract_table_csm({"table_csm": 3.0}, domain="tstat") == 3
     assert tstat_handler._extract_table_csm({"table_csm": "bad"}, domain="tstat") is None
+
+
+def test_tstat_status_rejects_wrong_typed_fields(caplog: object) -> None:
+    import logging
+
+    tstat = TstatState(tstat_id=1)
+    changed: set[str] = set()
+    tstat_handler._apply_tstat_status_fields(
+        tstat,
+        {
+            "temperature": 70,
+            "cool_setpoint": 75,
+            "heat_setpoint": 66,
+            "mode": "HEAT",
+            "fan_mode": "AUTO",
+            "humidity": 42,
+        },
+        changed,
+    )
+    changed.clear()
+    with caplog.at_level(logging.WARNING):  # type: ignore[attr-defined]
+        tstat_handler._apply_tstat_status_fields(
+            tstat,
+            {
+                "temperature": 70.5,
+                "cool_setpoint": "75",
+                "heat_setpoint": True,
+                "mode": 123,
+                "fan_mode": ["AUTO"],
+                "humidity": "42",
+            },
+            changed,
+        )
+    assert changed == set()
+    assert tstat.temperature == 70
+    assert tstat.cool_setpoint == 75
+    assert tstat.heat_setpoint == 66
+    assert tstat.mode == "HEAT"
+    assert tstat.fan_mode == "AUTO"
+    assert tstat.humidity == 42
+    assert len(caplog.records) == 6  # type: ignore[attr-defined]
