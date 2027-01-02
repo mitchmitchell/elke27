@@ -373,3 +373,13 @@ def test_user_helpers() -> None:
     assert user_state.has_pin is True
     assert user_state.flags == [1]
     assert user_state.fields["x"] == 1
+
+
+def test_a_refreshed_user_list_replaces_the_configured_set() -> None:
+    state = PanelState()
+
+    assert user.reconcile_configured_users(state, {"users": [1, 2, 3]}, now=1.0) == (1, 2, 3)
+    assert user.reconcile_configured_users(state, {"users": [2]}, now=2.0) == (2,)
+
+    assert state.inventory.configured_users == {2}
+    assert state.inventory.configured_users_complete is True

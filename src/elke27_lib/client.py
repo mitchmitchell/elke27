@@ -2252,8 +2252,10 @@ class Elke27Client:
             self._restamp_inventory()
         elif isinstance(evt, UserConfiguredInventoryReady):
             self._queue_bootstrap_attribs("user")
+            self._restamp_inventory()
         elif isinstance(evt, KeypadConfiguredInventoryReady):
             self._queue_bootstrap_attribs("keypad")
+            self._restamp_inventory()
         elif isinstance(evt, AreaStatusUpdated):
             self._mark_status_seen("area", [evt.area_id])
             # Only poll zones when the area bypass flag actually changed; an
@@ -3890,6 +3892,7 @@ class Elke27Client:
         if not result.ok or merged is None:
             return result.error or ProtocolError(f"{configured.command_key} failed.")
         configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
+        self._restamp_inventory()
         return None
 
     def _request_authenticate(

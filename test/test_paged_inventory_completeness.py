@@ -643,7 +643,6 @@ def _two_pages(route: tuple[str, str], key: str) -> Edit:
 
 
 async def _stamped(panel: SimulatedPanel, client: Elke27Client) -> Any:
-    panel.set_zone(1, open=True)
     await panel.settled()
     inventory = client.get_snapshot().inventory
     assert inventory is not None
@@ -724,4 +723,24 @@ async def test_keypad_list_requested_through_the_dispatcher_reads_both_blocks() 
 
     assert inventory.keypads == frozenset(range(1, 21))
     assert script.blocks == [1, 2]
+    await client.async_disconnect()
+
+
+async def test_keypad_get_attribs_stamps_the_keypads_with_no_other_update() -> None:
+    panel = _panel()
+    client = await _connect(panel, PagedScript(), [], ClientConfig(request_timeout_s=0.2))
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    before = client.get_snapshot().inventory
+    assert before is not None
+    assert before.keypads is None
+
+    def one_keypad(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        return [_with(reply, KEYPAD_CONFIGURED, keypads=[1], block_id=1, block_count=1)]
+
+    panel.set_reply_filter(PagedScript(one_keypad, route=KEYPAD_CONFIGURED))
+    await client.async_execute("keypad_get_attribs", keypad_id=1)
+
+    inventory = client.get_snapshot().inventory
+    assert inventory is not None
+    assert inventory.keypads == frozenset({1})
     await client.async_disconnect()

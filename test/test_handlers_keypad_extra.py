@@ -159,3 +159,17 @@ def test_keypad_get_table_info_handler_and_helpers() -> None:
     assert keypad_handler._extract_table_csm({"table_csm": "3"}, domain="keypad") == 3
     assert keypad_handler._extract_table_csm({"table_csm": "bad"}, domain="keypad") is None
     assert keypad_handler._extract_table_csm({"other": 1}, domain="keypad") is None
+
+
+def test_a_refreshed_keypad_list_replaces_the_configured_set() -> None:
+    state = PanelState()
+
+    assert keypad_handler.reconcile_configured_keypads(state, {"keypads": [1, 2, 3]}, now=1.0) == (
+        1,
+        2,
+        3,
+    )
+    assert keypad_handler.reconcile_configured_keypads(state, {"keypads": [2]}, now=2.0) == (2,)
+
+    assert state.inventory.configured_keypads == {2}
+    assert state.inventory.configured_keypads_complete is True
