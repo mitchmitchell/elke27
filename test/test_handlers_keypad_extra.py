@@ -9,6 +9,7 @@ from elke27_lib.events import (
     TableCsmChanged,
 )
 from elke27_lib.handlers import keypad as keypad_handler
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import KeypadState, PanelState
 from test.helpers.dispatch import make_ctx
 
@@ -41,6 +42,10 @@ def test_keypad_get_configured_handler() -> None:
     msg = {"keypad": {"get_configured": {"error_code": 9}}}
     assert handler(msg, make_ctx()) is True
     assert _any_event(emit, ApiError)
+
+    assert keypad_handler.reconcile_configured_keypads(state, {"block_id": 1}, now=3.0) == ()
+    assert state.inventory.configured_keypads == set()
+    assert state.inventory.configured_keypads_complete is False
 
     emit.events.clear()
     msg = {"keypad": {"get_configured": {"keypads": [1, 2], "block_id": 1, "block_count": 1}}}
@@ -115,11 +120,11 @@ def test_keypad_get_table_info_handler_and_helpers() -> None:
     assert _any_event(emit, TableCsmChanged)
     assert _any_event(emit, CsmSnapshotUpdated)
 
-    assert keypad_handler._extract_configured_ids({"keypads": [1, 2, "x"]}) == {1, 2}
-    assert keypad_handler._extract_configured_ids({"keypad_ids": [3]}) == {3}
-    assert keypad_handler._extract_configured_ids({"configured_keypads": [4]}) == {4}
-    assert keypad_handler._extract_configured_ids({"configured_keypad_ids": [5]}) == {5}
-    assert keypad_handler._extract_configured_ids({"none": []}) == set()
+    assert configured_ids({"keypads": [1, 2, "x"]}, "keypad") == [1, 2]
+    assert configured_ids({"keypad_ids": [3]}, "keypad") == [3]
+    assert configured_ids({"configured_keypads": [4]}, "keypad") == [4]
+    assert configured_ids({"configured_keypad_ids": [5]}, "keypad") == [5]
+    assert configured_ids({"none": []}, "keypad") is None
 
     assert keypad_handler._normalize_name(None) is None
     assert keypad_handler._normalize_name("   ") is None
@@ -154,3 +159,17 @@ def test_keypad_get_table_info_handler_and_helpers() -> None:
     assert keypad_handler._extract_table_csm({"table_csm": "3"}, domain="keypad") == 3
     assert keypad_handler._extract_table_csm({"table_csm": "bad"}, domain="keypad") is None
     assert keypad_handler._extract_table_csm({"other": 1}, domain="keypad") is None
+
+
+def test_a_refreshed_keypad_list_replaces_the_configured_set() -> None:
+    state = PanelState()
+
+    assert keypad_handler.reconcile_configured_keypads(state, {"keypads": [1, 2, 3]}, now=1.0) == (
+        1,
+        2,
+        3,
+    )
+    assert keypad_handler.reconcile_configured_keypads(state, {"keypads": [2]}, now=2.0) == (2,)
+
+    assert state.inventory.configured_keypads == {2}
+    assert state.inventory.configured_keypads_complete is True

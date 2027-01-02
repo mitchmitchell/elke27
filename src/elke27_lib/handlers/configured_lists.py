@@ -18,6 +18,8 @@ CONFIGURED_LIST_KEYS: Mapping[str, tuple[str, ...]] = {
     "barrier": ("barriers", "barrier_ids", "configured_barriers", "configured_barrier_ids"),
     "lock": ("locks", "lock_ids", "configured_locks", "configured_lock_ids"),
     "tstat": ("tstats", "tstat_ids", "configured_tstats", "configured_tstat_ids"),
+    "user": ("users", "user_ids", "configured_users", "configured_user_ids"),
+    "keypad": ("keypads", "keypad_ids", "configured_keypads", "configured_keypad_ids"),
 }
 
 

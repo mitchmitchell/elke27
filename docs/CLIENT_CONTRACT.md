@@ -129,13 +129,15 @@ a breaking change.
   - `barrier`
   - `lock`
   - `tstat`
+  - `user`
+  - `keypad`
 - While paging is in progress, snapshots include configured ids known so far (may be empty).
 - `PanelSnapshot.inventory` is `None` until READY. READY implies a `PanelInventory`
   built from the configured lists of the current session, stamped in the same
   snapshot that READY makes true (never from the `zones`, `areas` or other maps, which
   also hold ids that were only queried). A disconnect clears it; a new session
   starts at `None`. `areas`, `zones` and `outputs` are always set once it exists.
-  `lights`, `barriers`, `locks` and `thermostats` are `None` until that domain's
+  `lights`, `barriers`, `locks`, `thermostats`, `users` and `keypads` are `None` until that domain's
   configured list completes, then fixed for the session; `None` means unknown, not
   empty. A partial paged reply never produces an inventory, because READY waits for
   the complete areas, zones and outputs. A mid-session configuration refresh does not

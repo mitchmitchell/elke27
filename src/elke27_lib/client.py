@@ -174,10 +174,12 @@ from .handlers.area import (
 )
 from .handlers.barrier import reconcile_configured_barriers
 from .handlers.configured_lists import merge_configured_ids
+from .handlers.keypad import reconcile_configured_keypads
 from .handlers.light import reconcile_configured_lights
 from .handlers.lock import reconcile_configured_locks
 from .handlers.output import reconcile_configured_outputs
 from .handlers.tstat import reconcile_configured_tstats
+from .handlers.user import reconcile_configured_users
 from .handlers.zone import make_zone_configured_merge, reconcile_configured_zones
 from .kernel_loop import (
     DiscoverResult,
@@ -594,6 +596,16 @@ _CONFIGURED_INVENTORY_FOR_ATTRIBS: Mapping[str, _ConfiguredInventory] = {
         "tstat_get_configured",
         reconcile_configured_tstats,
         lambda inv: bool(inv.configured_tstats) or inv.configured_tstats_complete,
+    ),
+    "user_get_attribs": _ConfiguredInventory(
+        "user_get_configured",
+        reconcile_configured_users,
+        lambda inv: bool(inv.configured_users) or inv.configured_users_complete,
+    ),
+    "keypad_get_attribs": _ConfiguredInventory(
+        "keypad_get_configured",
+        reconcile_configured_keypads,
+        lambda inv: bool(inv.configured_keypads) or inv.configured_keypads_complete,
     ),
 }
 
@@ -1544,6 +1556,10 @@ class Elke27Client:
             thermostats=_stamp_domain(
                 fixed.thermostats, inv.configured_tstats, inv.configured_tstats_complete
             ),
+            users=_stamp_domain(fixed.users, inv.configured_users, inv.configured_users_complete),
+            keypads=_stamp_domain(
+                fixed.keypads, inv.configured_keypads, inv.configured_keypads_complete
+            ),
         )
         return self._inventory_stamp
 
@@ -2236,8 +2252,10 @@ class Elke27Client:
             self._restamp_inventory()
         elif isinstance(evt, UserConfiguredInventoryReady):
             self._queue_bootstrap_attribs("user")
+            self._restamp_inventory()
         elif isinstance(evt, KeypadConfiguredInventoryReady):
             self._queue_bootstrap_attribs("keypad")
+            self._restamp_inventory()
         elif isinstance(evt, AreaStatusUpdated):
             self._mark_status_seen("area", [evt.area_id])
             # Only poll zones when the area bypass flag actually changed; an
@@ -3574,39 +3592,6 @@ class Elke27Client:
                 configured_error = await self._load_configured_inventory(configured_inventory)
                 if configured_error is not None:
                     return _err(configured_error)
-            if spec.key == "user_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_users and not inv.configured_users_complete:
-                    configured_result = await self.async_execute("user_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error or ProtocolError("user_get_configured failed.")
-                        )
-                    users = configured_result.data.get("users") if configured_result.data else None
-                    if isinstance(users, list):
-                        users_list = cast(list[object], users)
-                        inv.configured_users = {
-                            item for item in users_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_users_complete = True
-            if spec.key == "keypad_get_attribs":
-                inv = self._kernel.state.inventory
-                if not inv.configured_keypads and not inv.configured_keypads_complete:
-                    configured_result = await self.async_execute("keypad_get_configured")
-                    if not configured_result.ok:
-                        return _err(
-                            configured_result.error
-                            or ProtocolError("keypad_get_configured failed.")
-                        )
-                    keypads = (
-                        configured_result.data.get("keypads") if configured_result.data else None
-                    )
-                    if isinstance(keypads, list):
-                        keypads_list = cast(list[object], keypads)
-                        inv.configured_keypads = {
-                            item for item in keypads_list if isinstance(item, int) and item >= 1
-                        }
-                    inv.configured_keypads_complete = True
             pin_error = self._wire_pin_string_error(spec, params)
             if pin_error is not None:
                 return _err(pin_error)
@@ -3907,6 +3892,10 @@ class Elke27Client:
         if not result.ok or merged is None:
             return result.error or ProtocolError(f"{configured.command_key} failed.")
         configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
+        version = self._snapshot.version
+        self._restamp_inventory()
+        if self._snapshot.version != version:
+            self._notify_snapshot_listeners()
         return None
 
     def _request_authenticate(
@@ -4369,17 +4358,7 @@ def _merge_configured_outputs(blocks: list[PagedBlock], block_count: int) -> Map
 
 
 def _merge_configured_users(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("users", "user_ids", "configured_users", "configured_user_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"users": sorted(set(merged)), "block_count": block_count}
+    return merge_configured_ids(blocks, block_count, "user")
 
 
 def _merge_configured_lights(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
@@ -4399,17 +4378,7 @@ def _merge_configured_tstats(blocks: list[PagedBlock], block_count: int) -> Mapp
 
 
 def _merge_configured_keypads(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:
-    keys = ("keypads", "keypad_ids", "configured_keypads", "configured_keypad_ids")
-    merged: list[int] = []
-    for block in blocks:
-        for key in keys:
-            value = block.payload.get(key)
-            if isinstance(value, list):
-                value_list = cast(list[object], value)
-                for item in value_list:
-                    if isinstance(item, int):
-                        merged.append(item)
-    return {"keypads": sorted(set(merged)), "block_count": block_count}
+    return merge_configured_ids(blocks, block_count, "keypad")
 
 
 def _merge_rule_blocks(blocks: list[PagedBlock], block_count: int) -> Mapping[str, Any]:

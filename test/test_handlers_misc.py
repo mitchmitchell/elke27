@@ -17,6 +17,7 @@ from elke27_lib.events import (
     UserConfiguredInventoryReady,
 )
 from elke27_lib.handlers import bus_ios, network_param, rule, tstat, user
+from elke27_lib.handlers.configured_lists import configured_ids
 from elke27_lib.states import PanelState, TstatState, UserState
 from test.helpers.dispatch import make_ctx
 
@@ -295,6 +296,10 @@ def test_user_handlers() -> None:
     assert handler(msg, make_ctx()) is True
     assert _any_event(emit, ApiError)
 
+    assert user.reconcile_configured_users(state, {"block_id": 1}, now=3.0) == ()
+    assert state.inventory.configured_users == set()
+    assert state.inventory.configured_users_complete is False
+
     emit.events.clear()
     msg = {"user": {"get_configured": {"users": [1, 2], "block_id": 1, "block_count": 1}}}
     assert handler(msg, make_ctx()) is True
@@ -345,11 +350,11 @@ def test_user_handlers() -> None:
 
 
 def test_user_helpers() -> None:
-    assert user._extract_configured_ids({"users": [1, 0, 2, "x"]}) == {1, 2}
-    assert user._extract_configured_ids({"user_ids": [3]}) == {3}
-    assert user._extract_configured_ids({"configured_users": [4]}) == {4}
-    assert user._extract_configured_ids({"configured_user_ids": [5]}) == {5}
-    assert user._extract_configured_ids({"none": []}) == set()
+    assert configured_ids({"users": [1, 0, 2, "x"]}, "user") == [1, 2]
+    assert configured_ids({"user_ids": [3]}, "user") == [3]
+    assert configured_ids({"configured_users": [4]}, "user") == [4]
+    assert configured_ids({"configured_user_ids": [5]}, "user") == [5]
+    assert configured_ids({"none": []}, "user") is None
     assert user._normalize_name(None) is None
     assert user._normalize_name("   ") is None
     assert user._normalize_name(" Bob ") == "Bob"
@@ -368,3 +373,13 @@ def test_user_helpers() -> None:
     assert user_state.has_pin is True
     assert user_state.flags == [1]
     assert user_state.fields["x"] == 1
+
+
+def test_a_refreshed_user_list_replaces_the_configured_set() -> None:
+    state = PanelState()
+
+    assert user.reconcile_configured_users(state, {"users": [1, 2, 3]}, now=1.0) == (1, 2, 3)
+    assert user.reconcile_configured_users(state, {"users": [2]}, now=2.0) == (2,)
+
+    assert state.inventory.configured_users == {2}
+    assert state.inventory.configured_users_complete is True
