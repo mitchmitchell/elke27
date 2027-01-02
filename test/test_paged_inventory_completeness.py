@@ -744,3 +744,54 @@ async def test_keypad_get_attribs_stamps_the_keypads_with_no_other_update() -> N
     assert inventory is not None
     assert inventory.keypads == frozenset({1})
     await client.async_disconnect()
+
+
+def _record_stamps(client: Elke27Client, attribute: str) -> list[frozenset[int] | None]:
+    seen: list[frozenset[int] | None] = []
+
+    def record(_event: Any) -> None:
+        inventory = client.get_snapshot().inventory
+        seen.append(None if inventory is None else getattr(inventory, attribute))
+
+    client.subscribe(record)
+    return seen
+
+
+async def test_keypad_get_attribs_notifies_subscribers_of_the_stamped_keypads() -> None:
+    panel = _panel()
+    client = await _connect(panel, PagedScript(), [], ClientConfig(request_timeout_s=0.2))
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    await panel.settled()
+    seen = _record_stamps(client, "keypads")
+
+    def one_keypad(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        return [_with(reply, KEYPAD_CONFIGURED, keypads=[1], block_id=1, block_count=1)]
+
+    panel.set_reply_filter(PagedScript(one_keypad, route=KEYPAD_CONFIGURED))
+    await client.async_execute("keypad_get_attribs", keypad_id=1)
+
+    assert frozenset({1}) in seen
+    await client.async_disconnect()
+
+
+async def test_user_list_completing_after_ready_is_stamped_and_notified() -> None:
+    def refuse_then_list(block_id: int, occurrence: int, reply: Message) -> Sequence[Message]:
+        if occurrence == 1:
+            return [_with(reply, USER_CONFIGURED, error_code=11008)]
+        return [_with(reply, USER_CONFIGURED, users=[1, 2], block_id=1, block_count=1)]
+
+    panel = _panel()
+    client = await _connect(panel, PagedScript(refuse_then_list, route=USER_CONFIGURED), [])
+    assert await client.wait_ready(READY_TIMEOUT_S) is True
+    await panel.settled()
+    before = client.get_snapshot().inventory
+    assert before is not None
+    assert before.users is None
+    seen = _record_stamps(client, "users")
+
+    assert client.request(USER_CONFIGURED, block_id=1).ok is True
+    inventory = await _stamped(panel, client)
+
+    assert inventory.users == frozenset({1, 2})
+    assert frozenset({1, 2}) in seen
+    await client.async_disconnect()

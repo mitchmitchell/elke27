@@ -3892,7 +3892,10 @@ class Elke27Client:
         if not result.ok or merged is None:
             return result.error or ProtocolError(f"{configured.command_key} failed.")
         configured.reconcile(self._kernel.state, merged, now=self._kernel.now())
+        version = self._snapshot.version
         self._restamp_inventory()
+        if self._snapshot.version != version:
+            self._notify_snapshot_listeners()
         return None
 
     def _request_authenticate(
